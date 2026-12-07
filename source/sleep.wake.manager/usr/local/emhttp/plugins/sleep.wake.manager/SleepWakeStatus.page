@@ -1,0 +1,403 @@
+Menu="SleepWake:1"
+Title="Status"
+Tag="bed"
+---
+<?PHP
+/* Sleep & Wake Manager - Status tab. GPL-2.0. Replaces Dynamix S3 Sleep by Ronald van den Berg (bonienl). */
+$swm = 'sleep.wake.manager';
+$swmCsrf = (string)(@parse_ini_file('/var/local/emhttp/var.ini')['csrf_token'] ?? '');
+$legacy    = is_file('/var/log/plugins/dynamix.s3.sleep.plg') || is_file('/boot/config/plugins/dynamix.s3.sleep.plg');
+$legacyCfg = is_file('/boot/config/plugins/dynamix.s3.sleep/dynamix.s3.sleep.cfg');
+?>
+<link rel="stylesheet" href="/plugins/<?=$swm?>/sleepwake.css?v=<?=filemtime("$docroot/plugins/$swm/sleepwake.css")?>">
+<script src="/plugins/<?=$swm?>/swm-legacy.js?v=<?=filemtime("$docroot/plugins/$swm/swm-legacy.js")?>"></script>
+<script>SwmLegacy.csrf = '<?=htmlspecialchars($swmCsrf)?>';</script>
+
+<?if ($legacy):?>
+<div class="swm-legacy" id="swm-legacy">
+  <i class="fa fa-moon-o swm-legacy-icon"></i>
+  <div class="swm-legacy-text"><span class="swm-legacy-label">_(Action required)_</span><b>_(Dynamix S3 Sleep is still installed.)_</b> _(Sleep &amp; Wake Manager keeps its service stopped until the old plugin is removed - the two cannot manage sleep together.)_</div>
+  <div class="swm-legacy-actions">
+    <?if ($legacyCfg):?><a href="#" onclick="SwmLegacy.import();return false">_(Import old settings)_</a><?endif;?>
+    <input type="button" value="_(Remove old plugin)_" onclick="SwmLegacy.remove()">
+  </div>
+</div>
+<?endif;?>
+<script>
+var SwmStatus = {
+  url: '/plugins/<?=$swm?>/include/status.php',
+  ctl: '/plugins/<?=$swm?>/include/control.php',
+  csrf: '<?=htmlspecialchars($swmCsrf)?>',
+  names: {inhibit:"_(Inhibit)_", schedule:"_(Schedule)_", parity:"_(Parity / rebuild)_", pools:"_(Storage pools)_", mover:"_(Mover)_",
+          vms:"_(Virtual machines)_", process:"_(Processes)_", media:"_(Media streaming)_",
+          disks:"_(Disk activity)_", network:"_(Network)_",
+          sessions:"_(User sessions)_", smb:"_(SMB files)_", hosts:"_(Monitored hosts)_"},
+
+  /* The banner is the whole page at a glance: what it's doing, when it may
+   * sleep, when it comes back - with the actions on the row beneath, so
+   * nothing anybody came here to do is below the fold. */
+  facts: function(d) {
+    var s = d.status || {}, cells = '';
+    var when = function(t) {
+      var dt = new Date(t * 1000), now = new Date();
+      var hm = dt.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+      if (dt.toDateString() === now.toDateString()) return hm + ' _(today)_';
+      var tom = new Date(now.getTime() + 86400000);
+      if (dt.toDateString() === tom.toDateString()) return hm + ' _(tomorrow)_';
+      return dt.toLocaleDateString() + ' ' + hm;
+    };
+
+    var head, sub = '';
+    if (!d.running) {
+      head = '_(Service stopped)_';
+      // An enabled service can remain stopped after removing the old plugin.
+      // Offer a direct start without requiring a settings change.
+      sub = d.legacy   ? '_(the old Dynamix S3 Sleep plugin must be removed first)_'
+          : d.enabled  ? '_(it is set to run but is not running - start it below)_'
+                       : '_(enable it under Mode in Settings, with the array started)_';
+    }
+    else if (s.state == 'blocked') head = '_(Blocked - sleep is not permitted right now)_';
+    else if (s.hold) head = '_(Ready to sleep, but holding off)_';
+    else if (s.state == 'counting') head = (s.action == 'shutdown' ? '_(Counting down to shutdown)_' : '_(Counting down to sleep)_') + ' &middot; ' + s.timer + ' _(of)_ ' + (s.windowIdle || s.idleMinutes) + ' _(min remaining)_';
+    else head = '_(Waiting - activity detected, timer reset)_';
+
+    var lines = '';
+    if (sub) lines += '<span class="swm-fact-sub">' + sub + '</span>';
+    if (d.running && s.hold) lines += '<span class="swm-fact-sub swm-check-bad">&#128993; ' + SwmStatus.esc(s.hold) + '</span>';
+    // A refused suspend is the one failure where everything visible went right:
+    // conditions met, pipeline run, countdown at zero - and the machine simply
+    // stayed on. Without the kernel's own answer that reads as the plugin
+    // silently not working. Shown while it is still the most recent thing to
+    // have happened, then it belongs to the Report tab's history.
+    if (d.running && s.lastFail && s.lastFailAt > 0 && (d.now - s.lastFailAt) < 21600) {
+      var mins = Math.max(1, Math.round((d.now - s.lastFailAt) / 60));
+      lines += '<span class="swm-fact-sub swm-check-bad">&#128308; _(sleep was refused)_ ' +
+               (mins < 60 ? mins + ' _(min ago)_' : Math.round(mins / 60) + ' _(hours ago)_') +
+               ': ' + SwmStatus.esc(s.lastFail) + '</span>';
+    }
+    // A countdown that jumps back with no explanation reads as a slot machine.
+    // Only said while it is still the reason the timer is where it is.
+    var lr = d.lastReset;
+    if (d.running && lr && s.state == 'counting' && lr.when > 0) {
+      var ago = Math.max(0, Math.round((d.now - lr.when) / 60));
+      if (ago <= ((s.windowIdle || s.idleMinutes) - s.timer) + 1) {
+        lines += '<span class="swm-fact-sub">_(restarted)_ ' +
+                 (ago < 1 ? '_(just now)_' : ago + ' _(min ago)_') + ': ' +
+                 SwmStatus.esc(lr.reason || (SwmStatus.names[lr.name] || lr.name)) + '</span>';
+      }
+    }
+    // Keep Monitor prominent so users can see why the server stays awake:
+    // it records sleep decisions without acting on them.
+    var mon = '';
+    if (s.monitor == 'yes') {
+      mon = '<span class="swm-badge">_(MONITORING)_</span>';
+      if (s.monitorDone == 'yes') {
+        lines += '<span class="swm-fact-sub">' + "_(monitoring has finished - switch Execute function to Sleep when you're ready)_" + '</span>';
+      } else if (s.monitorUntil > 0) {
+        var left = Math.max(0, Math.round((s.monitorUntil - d.now) / 3600));
+        lines += '<span class="swm-fact-sub">_(watching only, never sleeping)_ &middot; ' +
+                 (left >= 24 ? Math.round(left / 24) + ' _(days left)_' : left + ' _(hours left)_') + '</span>';
+      }
+    }
+    cells += '<div><span class="swm-summary-label">_(Status)_</span><b>' + head + '</b>' +
+             mon + lines + '</div>';
+    if (!d.running) return cells;
+
+    var sleepTxt, nxt = s.windowNextAction;
+    var thenTxt = (nxt && nxt != 'none' && nxt != s.action)
+      ? (nxt == 'shutdown' ? ', _(then it shuts down)_' : ', _(then it sleeps)_') : '';
+    if (s.windowState == 'always')    sleepTxt = '_(any time)_';
+    else if (s.windowState == 'open') sleepTxt = (s.action == 'shutdown' ? '_(shutdown window open now, until)_' : '_(open now, until)_') + ' <b>' + when(s.windowAt) + '</b>' + thenTxt;
+    else if (s.windowState == 'shut' && s.windowAt) sleepTxt = (nxt == 'shutdown' ? '_(shutdown window opens)_' : '_(opens)_') + ' <b>' + when(s.windowAt) + '</b>';
+    else sleepTxt = '_(no window is set)_';
+
+    var wakeTxt;
+    if (!s.nextWake) wakeTxt = '_(nothing scheduled)_';
+    // ",safety" is SWM_SAFETY_LABEL (scripts/sleepwake): a wake time's label can
+    // never itself contain a "," (entries are split on it before their own "="
+    // is parsed), so a user naming their own wake time "safety" can never be
+    // mistaken for this fallback marker.
+    else if (s.nextWakeLabel == ',safety') wakeTxt = '<b>' + when(s.nextWake) + '</b> (_(safety net)_)';
+    else if (s.nextWakeLabel == ',switchover') wakeTxt = '<b>' + when(s.nextWake) + '</b> (_(to shut down)_)';
+    else wakeTxt = '<b>' + when(s.nextWake) + '</b>' + (s.nextWakeLabel ? ' &middot; ' + SwmStatus.esc(s.nextWakeLabel) : '');
+
+    cells += '<div><span class="swm-summary-label">_(Sleep window)_</span>' + sleepTxt + '</div>';
+    cells += '<div><span class="swm-summary-label">_(Next wake)_</span>' + wakeTxt + '</div>';
+    return cells;
+  },
+
+  /* Answers "why didn't it sleep?" in a way somebody can act on.
+   *
+   * Blocked minutes alone cannot answer it. A handful of scattered blocking
+   * minutes is a handful of separate interruptions, each one discarding a whole
+   * countdown, so a small total reads as harmless when it is the entire cause.
+   * What matters is how far the countdown got and what kept knocking it back.
+   *
+   * Anything that cannot be acted on is left out. Information a user cannot do
+   * anything with is not neutral, it is noise that hides the part that matters. */
+  explain: function(d) {
+    var b = d.blockers || {}, s = d.status || {}, out = '';
+    var need = parseInt(s.windowIdle || d.idleMinutes || s.idleMinutes || 30, 10);
+
+    // The window restarts whenever a setting changes, so this is the normal
+    // state shortly after someone edits something. Saying "in the last 24
+    // hours" over an hour of data would simply be untrue.
+    if ((b.eligible || 0) < 30) {
+      return '<p class="swm-history"><b>_(Still measuring)_.</b> _(Sleep has been allowed for)_ ' +
+             SwmStatus.dur((b.eligible || 0) * 60) + ' _(so far)_.</p>';
+    }
+
+    var win = SwmStatus.dur(b.window || 0);
+    if (b.sleeps > 0) {
+      out += '<p class="swm-history"><b>_(Your server slept)_ ' +
+             (b.sleeps == 1 ? '_(once)_' : b.sleeps + ' _(times)_') + ' _(in the last)_ ' + win +
+             '</b>, ' + SwmStatus.dur(b.slept) + ' _(in total)_.</p>';
+    } else {
+      out += '<p class="swm-history"><b>' + "_(Your server hasn't slept in the last)_" + ' ' + win + '.</b> ' +
+             '_(Sleep was allowed for)_ ' + SwmStatus.dur((b.eligible || 0) * 60) + ' _(of that)_. ' +
+             '_(The longest quiet stretch was)_ <b>' + (b.best || 0) + ' _(min)_</b>, ' +
+             '_(and it needs)_ <b>' + need + '</b>.</p>';
+    }
+
+    // Which check kept restarting the countdown, and what to do about it.
+    var rs = b.restarts || {};
+    var worst = Object.keys(rs).sort(function(x, y) { return rs[y] - rs[x]; });
+    if ((b.resets || 0) > 0 && worst.length) {
+      out += '<p class="swm-history">_(The countdown restarted)_ <b>' + b.resets + '</b> _(times)_, ' +
+             rs[worst[0]] + ' _(of them because of)_ ' +
+             (SwmStatus.names[worst[0]] || worst[0]).toLowerCase() + '.</p>';
+      out += SwmStatus.advice(worst[0], d, rs[worst[0]]);
+    }
+
+    // A gate that held sleep off for a long stretch is a separate story from a
+    // countdown that kept restarting, and deserves its own line. Network is the
+    // common case, because it pauses rather than resets: the countdown is not
+    // being thrown away, it is being held, and saying so is the difference
+    // between "something is wrong" and "this is just taking a while".
+    var top = (b.top || []).filter(function(t) { return !(t.name in rs) && t.minutes >= 15; });
+    if (top.length) {
+      out += '<p class="swm-history">_(The countdown was paused for)_ <b>' +
+             SwmStatus.dur(top[0].minutes * 60) + '</b> _(by)_ ' +
+             (SwmStatus.names[top[0].name] || top[0].name).toLowerCase() + '.</p>';
+      out += SwmStatus.advice(top[0].name, d, top[0].minutes);
+    }
+    return out;
+  },
+
+  /* One sentence per cause. Some of these advise, because a setting is probably
+   * wrong. Some reassure, because the plugin did exactly what it was asked and
+   * sending somebody hunting for a fault that isn't there is worse than saying
+   * nothing. Names of settings are quoted exactly as they appear on screen. */
+  advice: function(name, d, count) {
+    var nf = d.netFloor, ds = d.diskShares, lim = d.netLimit, t = '';
+    switch (name) {
+      case 'network':
+        if (nf && nf.samples >= 30) {
+          // nf.suggest comes from the same function as the Report tab's and
+          // the export's figure, so all three pages quote one number; a
+          // formula per page would let them disagree inside a single document.
+          t = '_(Your network limit is)_ ' + SwmStatus.esc(lim) + " KB/s. _(While sleep was allowed this server's background traffic sat around)_ " +
+              nf.typical + ' KB/s _(and reached)_ ' + nf.peak + '. _(Try)_ <b>' + nf.suggest + ' KB/s</b>.';
+        } else {
+          // No measured floor yet, so explain the trap instead of pointing
+          // vaguely at another tab: a limit below the server's own background
+          // chatter is one the countdown can never survive.
+          t = '_(Network traffic went over your)_ ' + SwmStatus.esc(lim) + ' KB/s _(limit)_ ' + count + ' _(times)_. ' +
+              "_(If a server's background chatter normally sits above the limit, the countdown can never finish)_. " +
+              '_(The Settings tab shows the live figure next to)_ <b>_(Network must be quieter than)_</b>.';
+        }
+        break;
+      case 'disks':
+        if (ds && ds.shares && ds.shares.length) {
+          t = '_(That disk holds)_ <b>' + ds.shares.map(SwmStatus.esc).join(', ') + '</b>. ' + (ds.appdata
+            ? '_(Appdata on an array disk is the usual cause, because containers write to it constantly. Moving it to a pool normally fixes this)_.'
+            : "_(Something is reading or writing it, so it never gets to spin down. To let the server sleep anyway, set)_ <b>_(Wait for array disk inactivity)_</b> _(to)_ <b>_(Yes, except some disks)_</b> _(and tick)_ <b>" + SwmStatus.esc(ds.disk) + '</b>.');
+        }
+        break;
+      case 'sessions':
+        t = '_(Closing that session lets the countdown run. If you leave a terminal open all day, untick it under)_ <b>_(Stay awake while users are connected)_</b>.';
+        break;
+      case 'smb':
+        t = '_(Sleeping with files open risks losing anything not yet written, so the server waits)_.';
+        break;
+      case 'hosts':
+        t = "_(That's one of the hosts you asked it to watch under)_ <b>_(Stay awake while these hosts respond)_</b>. _(Remove it if it's always on)_.";
+        break;
+      case 'parity':
+        t = '_(A parity check or rebuild was running. That always blocks sleep, and there is nothing here to change)_.';
+        break;
+      case 'mover':
+        t = "_(If you'd rather sleep while the mover works, untick it under)_ <b>_(Never sleep during)_</b>.";
+        break;
+      case 'vms':
+        t = "_(Change that under)_ <b>_(VM handling)_</b> _(if you'd rather it was paused or shut down)_.";
+        break;
+      case 'process':
+        t = '_(If that pattern catches something that is not really work, narrow it under)_ <b>_(Stay awake while these processes run)_</b>.';
+        break;
+      case 'media':
+        t = '_(Nothing to fix here, somebody was watching something)_.';
+        break;
+      case 'inhibit':
+        t = '_(Sleep was held off by hand. You can release it on this page)_.';
+        break;
+    }
+    return t ? '<p class="swm-history">' + t + '</p>' : '';
+  },
+  dur: function(sec) {
+    sec = Math.max(0, parseInt(sec, 10) || 0);
+    var h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+    if (m === 60) { h += 1; m = 0; }
+    if (h >= 24) { var d = Math.floor(h / 24); h = h % 24; return h ? d + 'd ' + h + 'h' : d + 'd'; }
+    if (h && m) return h + 'h ' + m + 'm';
+    if (h) return h + 'h';
+    return m + 'm';
+  },
+  esc: function(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function(ch) {
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]; }); },
+  poll: function() {
+    $.getJSON(SwmStatus.url, function(d) {
+      if (d && d.csrf) SwmStatus.csrf = d.csrf;
+      $('#swm-facts').html(SwmStatus.facts(d));
+      var h = '';
+      if (d.running && d.status) {
+        var s = d.status, checks = '';
+        s.checks.forEach(function(c) {
+          var ok = c.state == 'ok';
+          checks += '<p class="' + (ok ? 'swm-check-ok' : 'swm-check-bad') + '">' + (ok ? '&#128994; ' : '&#128308; ') +
+               (SwmStatus.names[c.name] || c.name) + (c.reason ? ' &mdash; ' + SwmStatus.esc(c.reason) : '') + '</p>';
+        });
+        // Two columns: twelve single-line rows is most of a screen, and the
+        // reasoning below them deserves to be visible without scrolling.
+        h += '<div class="swm-checks">' + checks + '</div>';
+        var why = SwmStatus.explain(d);
+        if (why) h += '<div class="swm-why"><div class="swm-why-title">_(Why it hasn\u0027t slept)_</div>' + why + '</div>';
+      }
+      $('#swm-state').html(h);
+      var hh = '';
+      (d.history || []).slice(-12).reverse().forEach(function(e) {
+        hh += '<p class="swm-history">' + new Date(e[0] * 1000).toLocaleString() + ' &mdash; ' + SwmStatus.esc(e[1] || '') + '</p>';
+      });
+      $('#swm-history').html(hh || '<p class="swm-history">_(No events yet)_</p>');
+      SwmStatus.savings(d.savings);
+      // Taken from the inhibit file, so it is correct even when the service is
+      // stopped. The three inhibit buttons and the release button are two
+      // states of one control: only the one that currently makes sense shows.
+      var inh = d.inhibit || {};
+      $('#swm-start-wrap').css('display', (!d.running && d.enabled && !d.legacy) ? '' : 'none');
+      $('#swm-inhibit-btns').toggle(!inh.active);
+      $('#swm-release-wrap').css('display', inh.active ? '' : 'none');
+      $('#swm-inhibit-state').html(inh.active
+        ? '&#128274; ' + (inh.until ? '_(held off until)_ ' + new Date(inh.until * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : '_(held off until released)_')
+        : '');
+    });
+  },
+  savings: function(s) {
+    s = s || {};
+    var slept = s.slept || 0;
+    var txt = '_(Asleep for)_ <b>' + SwmStatus.dur(slept) + '</b>';
+    if (s.since) txt += ' _(since)_ ' + new Date(s.since * 1000).toLocaleDateString();
+    // Always show the figures, even at zero, and name whatever is missing.
+    // Otherwise there's no way to tell an unconfigured feature from a broken
+    // one.
+    if (s.havePower) {
+      txt += ' &middot; <b>' + Number(s.kwh || 0).toFixed(2) + ' kWh</b> _(saved)_';
+      if (s.haveRate) txt += ' &middot; _(about)_ <b>' + SwmStatus.esc(s.symbol) + Number(s.cost || 0).toFixed(2) + '</b> _(at your current price)_';
+    }
+    var missing = [];
+    if (!s.havePower) missing.push("_(your server's power draw)_");
+    if (!s.haveRate)  missing.push("_(your electricity price)_");
+    var note = '';
+    if (missing.length) note += "_(Set)_ " + missing.join(" _(and)_ ") + " _(under Energy and cost in Settings below to see what sleeping is saving you)_.";
+    if (!slept) note += (note ? ' ' : '') + "_(The total starts after the first sleep)_.";
+    $('#swm-savings').html('<p>' + txt +
+      (slept ? ' <a href="#" onclick="SwmStatus.resetSavings();return false" style="font-size:11px;opacity:.7">_(reset)_</a>' : '') +
+      '</p>' + (note ? '<p class="swm-history">' + note + '</p>' : ''));
+  },
+  resetSavings: function() {
+    swal({title: "_(Reset the savings total)_?", text: "_(The running total of time asleep and energy saved starts again from now)_.",
+          type: "warning", showCancelButton: true, confirmButtonText: "_(Reset)_", cancelButtonText: "_(Cancel)_"},
+      function(ok) { if (ok) SwmStatus.act('reset_savings', {}, "_(Savings total reset)_"); });
+  },
+  act: function(action, extra, okMsg) {
+    var send = function(t) {
+      $.post(SwmStatus.ctl, $.extend({action: action, csrf_token: t}, extra || {}), function(r) {
+        SwmStatus.poll();
+        if (r && r.ok === false) { swal("_(That did not work)_", SwmStatus.esc(r.error || ''), "error"); return; }
+        if (okMsg) swal({title: okMsg, type: "success", timer: 1800, showConfirmButton: false});
+      }, 'json').fail(function() {
+        swal("_(That did not work)_", "_(The server did not respond - check the system log)_", "error");
+      });
+    };
+    if (SwmStatus.csrf) { send(SwmStatus.csrf); return; }
+    $.getJSON(SwmStatus.url, function(d) { SwmStatus.csrf = (d && d.csrf) || ''; send(SwmStatus.csrf); });
+  },
+  sleepNow: function() {
+    var send = function(t) {
+      $.post(SwmStatus.ctl, {action:'preflight', csrf_token:t}, function(r) {
+        var busy = (r && r.ok) ? (r.checks || []).filter(function(c) { return c.state !== 'ok'; }) : [];
+        var html = '';
+        if (busy.length) {
+          html = '<div style="text-align:left"><p>_(These conditions are not met right now)_:</p><ul style="margin:6px 0 0 18px">';
+          busy.forEach(function(c) {
+            html += '<li>' + SwmStatus.esc(SwmStatus.names[c.name] || c.name) +
+                    (c.reason ? ' &mdash; ' + SwmStatus.esc(c.reason) : '') + '</li>';
+          });
+          html += '</ul></div>';
+        }
+        swal({title: busy.length ? "_(Sleep anyway)_?" : "_(Put the server to sleep)_?",
+              text: html + "<p>_(Anything with passed-through hardware or a failing pre-sleep step will still stop it)_.</p>",
+              html: true, type: busy.length ? "warning" : "info", showCancelButton: true,
+              confirmButtonText: busy.length ? "_(Sleep anyway)_" : "_(Sleep)_", cancelButtonText: "_(Cancel)_"},
+          function(ok) { if (ok) SwmStatus.act('sleep_now', {}, "_(Going to sleep)_..."); });
+      }, 'json');
+    };
+    if (SwmStatus.csrf) { send(SwmStatus.csrf); return; }
+    $.getJSON(SwmStatus.url, function(d) { SwmStatus.csrf = (d && d.csrf) || ''; send(SwmStatus.csrf); });
+  },
+  ready: function() {
+    var icon = {ok: '&#128994;', warn: '&#128993;', fail: '&#128308;'};
+    var send = function(t) {
+      $.post(SwmStatus.ctl, {action: 'ready', csrf_token: t}, function(r) {
+        if (!r || !r.ok) { swal("_(Check failed)_", "_(The readiness check could not run)_", "error"); return; }
+        // Kept in the daemon's order, which follows the questions a person asks:
+        // can it sleep, will it come back, then the rest. Sorting by colour puts
+        // an optional shutdown caveat above "this server can sleep".
+        var list = r.checks || [];
+        var html = '<div style="text-align:left">';
+        list.forEach(function(c) {
+          html += '<p style="margin:6px 0"><b>' + (icon[c.state] || '') + ' ' + SwmStatus.esc(c.title) + '</b><br>' +
+                  '<span style="opacity:.85">' + SwmStatus.esc(c.detail) + '</span></p>';
+        });
+        html += '</div>';
+        swal({title: "_(Can this server sleep and wake)_?", text: html, html: true, confirmButtonText: "_(Close)_"});
+      }, 'json').fail(function() { swal("_(Check failed)_", "_(The request did not complete)_", "error"); });
+    };
+    if (SwmStatus.csrf) { send(SwmStatus.csrf); return; }
+    $.getJSON(SwmStatus.url, function(d) { SwmStatus.csrf = (d && d.csrf) || ''; send(SwmStatus.csrf); });
+  }
+};
+$(function() { SwmStatus.poll(); setInterval(SwmStatus.poll, 4000); });
+</script>
+
+<div class="swm-banner">
+<div class="swm-banner-facts" id="swm-facts"><div><span class="swm-summary-label">_(Status)_</span>_(Loading)_...</div></div>
+<div class="swm-banner-actions">
+<input type="button" value="_(Sleep now)_" onclick="SwmStatus.sleepNow()">
+<span id="swm-inhibit-btns">
+<input type="button" value="_(Inhibit 1h)_" onclick="SwmStatus.act('inhibit',{minutes:60},'_(Sleep inhibited for 1 hour)_')">
+<input type="button" value="_(Inhibit 8h)_" onclick="SwmStatus.act('inhibit',{minutes:480},'_(Sleep inhibited for 8 hours)_')">
+<input type="button" value="_(Inhibit until released)_" onclick="SwmStatus.act('inhibit_hold',{},'_(Sleep inhibited until you release it)_')">
+</span>
+<span id="swm-release-wrap" style="display:none"><span class="swm-held" id="swm-inhibit-state"></span><input type="button" id="swm-release" value="_(Release inhibit)_" onclick="SwmStatus.act('release',{},'_(Inhibit released)_')"></span>
+<span id="swm-start-wrap" style="display:none"><input type="button" value="_(Start the service)_" onclick="SwmStatus.act('start_service',{},'_(Service started)_')"></span>
+<input type="button" class="swm-btn-end" value="_(Check this server)_" onclick="SwmStatus.ready()">
+</div>
+</div>
+
+<div id="swm-state"></div>
+
+<div class="swm-panels">
+<div><div class="swm-why-title">_(Energy saved)_</div><div id="swm-savings"></div></div>
+<div><div class="swm-why-title">_(Recent activity)_</div><div id="swm-history"></div></div>
+</div>

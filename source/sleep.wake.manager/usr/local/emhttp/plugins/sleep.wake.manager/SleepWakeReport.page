@@ -1,0 +1,351 @@
+Menu="SleepWake:2"
+Title="Report"
+Tag="bar-chart"
+---
+<?PHP
+/* Sleep & Wake Manager - Report tab. GPL-2.0. Replaces Dynamix S3 Sleep by Ronald van den Berg (bonienl). */
+$swm = 'sleep.wake.manager';
+?>
+<link rel="stylesheet" href="/plugins/<?=$swm?>/sleepwake.css?v=<?=filemtime("$docroot/plugins/$swm/sleepwake.css")?>">
+
+<div class="swm-report" id="swm-report">
+  <div class="swm-rep-head">
+    <span class="swm-rep-period">
+      <label><input type="radio" name="swmDays" value="1" checked> _(Last 24 hours)_</label>
+      <label><input type="radio" name="swmDays" value="7"> _(Last 7 days)_</label>
+    </span>
+    <span class="swm-rep-tz" id="swm-rep-tz"></span>
+    <span class="swm-rep-grow"></span>
+    <input type="button" value="_(Export for AI help)_" onclick="SwmExport.open()">
+  </div>
+  <div id="swm-rep-body"><span style="opacity:.6">_(reading the trace)_...</span></div>
+</div>
+
+<script>
+var SwmReport = {
+  url: '/plugins/<?=$swm?>/include/reportdata.php',
+  days: 1,
+  d: null,
+
+  /* What each stretch of a day row is, sorted server-side (swm_report_show) by
+   * the question being asked: was sleep on offer, and if it was, what happened.
+   * Amber is kept for the one case worth chasing - sleep was allowed and
+   * something kept the server awake. Hours outside the sleep window are quiet
+   * grey, so a server that only sleeps at night is not drawn as busy all day.
+   *
+   * No colour per cause: that turns the row into something to decode against
+   * a key. The cause is in the sentence above each row and in the bars below. */
+  kinds: {
+    slept:    {label:"_(Asleep)_",            inbar:"_(Asleep)_",            min:8},
+    off:      {label:"_(Shut down)_",         inbar:"_(Shut down)_",         min:10},
+    counting: {label:"_(Counting down)_",     inbar:"_(Counting down)_",     min:14},
+    held:     {label:"_(Kept awake)_",        inbar:"_(Kept awake)_",        min:11},
+    closed:   {label:"_(Sleep not allowed)_", inbar:"_(Sleep not allowed)_", min:15},
+    hold:     {label:"_(Sleep not allowed)_", inbar:"_(On hold)_",           min:9},
+    nodata:   {label:"_(No record)_",         inbar:"_(No record)_",         min:9}
+  },
+  /* null = decide from the data: the line is drawn when a network limit is
+   * set or traffic kept the server awake, and left out when it explains
+   * nothing. The tick box overrides that either way. */
+  showNet: null,
+  names: {schedule:"_(Schedule)_", parity:"_(Parity / rebuild)_", pools:"_(Storage pools)_", mover:"_(Mover)_",
+          vms:"_(Virtual machines)_", process:"_(Processes)_", media:"_(Media streaming)_",
+          disks:"_(Disk activity)_", network:"_(Network)_", inhibit:"_(Inhibit)_",
+          sessions:"_(User sessions)_", smb:"_(SMB files)_", hosts:"_(Monitored hosts)_"},
+
+  esc: function(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+    });
+  },
+  name: function(k) { return SwmReport.names[k] || SwmReport.esc(k); },
+  hhmm: function(t) {
+    var d = new Date(t * 1000);
+    return (d.getHours() < 10 ? '0' : '') + d.getHours() + ':' + (d.getMinutes() < 10 ? '0' : '') + d.getMinutes();
+  },
+  dur: function(m) {
+    m = Math.round(m);
+    if (m < 60) return m + (m === 1 ? " _(minute)_" : " _(minutes)_");
+    var h = Math.floor(m / 60), r = m % 60;
+    return r ? h + 'h ' + r + 'm' : h + 'h';
+  },
+
+  load: function() {
+    $.getJSON(SwmReport.url + '?days=' + SwmReport.days, function(d) {
+      SwmReport.d = d;
+      $('#swm-rep-tz').text(d.tz || '');
+      SwmReport.render();
+    }).fail(function() {
+      $('#swm-rep-body').html('<div class="swm-rep-empty">' +
+        "_(The report could not be read. If the plugin has only just been installed there may be nothing recorded yet.)_" + '</div>');
+    });
+  },
+
+  render: function() {
+    var d = SwmReport.d;
+    if (!d) return;
+    $('#swm-rep-body').html(SwmReport.findings(d) + SwmReport.strip(d) + SwmReport.causes(d));
+  },
+
+  /* Findings first. Somebody opening this tab has a question - "why didn't it
+   * sleep" - and the answer belongs above the pictures, not under them. */
+  findings: function(d) {
+    var h = '<div class="swm-rep-findings">';
+    if (d.monitor && d.monitor.on) {
+      h += '<div class="swm-find monitor"><b>_(Monitoring)_</b> ' +
+           "_(nothing is being suspended)_" +
+           (d.monitor.would > 0
+             ? ' &middot; <b>' + d.monitor.would + '</b> ' + "_(times it would have slept)_"
+             : ' &middot; ' + "_(it has not yet found a moment it could have slept)_") + '</div>';
+    }
+    (d.findings || []).forEach(function(f) {
+      h += '<div class="swm-find ' + SwmReport.esc(f.kind) + '">' + SwmReport.esc(f.text) + '</div>';
+    });
+    return h + '</div>';
+  },
+
+  /* One row per day, newest first, because the question is nearly always
+   * "what happened last night". Each row is a headline that answers it, the
+   * day drawn on a midnight-to-midnight bar, and a sentence saying when or why
+   * not. The rows, their stretches and their sentences all come from the
+   * server (swm_report_days), in the server's timezone, so a browser elsewhere
+   * cannot shift a sleep onto the wrong row.
+   *
+   * A stretch wide enough to hold its own name carries it, so the bar reads
+   * without the key. Hover gives the times and, for amber, what was active. */
+  strip: function(d) {
+    if (!d.days || !d.days.length) return '';
+    var net = SwmReport.netWanted(d);
+    var h = '<div class="swm-rep-sect">' + "_(Day by day)_" + '</div><div class="swm-days">';
+    h += '<div class="swm-day-axis"><span class="swm-day-head"></span><span class="swm-day-track">';
+    for (var hr = 0; hr <= 24; hr += 3) {
+      h += '<i style="left:' + (hr / 24 * 100) + '%">' + (hr < 10 ? '0' : '') + hr + ':00</i>';
+    }
+    h += '</span></div>';
+
+    var seen = {};
+    d.days.slice().reverse().forEach(function(day) {
+      var len = Math.max(1, day.end - day.start);
+      h += '<div class="swm-day swm-day-' + SwmReport.esc(day.kind) + '">';
+      h += '<div class="swm-day-line"><span class="swm-day-head"><b>' + SwmReport.esc(day.label) + '</b>' +
+           '<span>' + SwmReport.esc(day.head) + '</span></span><span class="swm-day-track">';
+      (day.segs || []).forEach(function(sg) {
+        var k = SwmReport.kinds[sg.show] || SwmReport.kinds.nodata;
+        seen[sg.show] = 1;
+        var left = (sg.t - day.start) / len * 100, width = (sg.end - sg.t) / len * 100;
+        var tip = sg.from + ' - ' + sg.to + '  ' + k.inbar.replace(/<[^>]*>/g, '');
+        var causes = Object.keys(sg.why || {});
+        if (causes.length) tip += ': ' + causes.map(function(c) {
+          return SwmReport.names[c] ? $('<i>').html(SwmReport.names[c]).text() : c;
+        }).join(', ');
+        h += '<i class="swm-seg swm-k-' + SwmReport.esc(sg.show) + '" style="left:' + left.toFixed(3) +
+             '%;width:' + Math.max(0.15, width).toFixed(3) + '%" title="' + SwmReport.esc(tip) + '">' +
+             (width >= k.min ? '<span>' + k.inbar + '</span>' : '') + '</i>';
+      });
+      (day.marks || []).forEach(function(m) {
+        seen.fail = 1;
+        h += '<i class="swm-fail" style="left:' + ((m.t - day.start) / len * 100).toFixed(3) + '%" title="' +
+             SwmReport.esc(m.at + '  ' + "_(Sleep attempt failed)_" + ': ' + m.text) + '"></i>';
+      });
+      h += '</span></div>';
+      if (day.text) {
+        h += '<div class="swm-day-text"><span class="swm-day-head"></span><span>' + SwmReport.esc(day.text) + '</span></div>';
+      }
+      if (net) h += SwmReport.sparkline(d, day);
+      h += '</div>';
+    });
+
+    // Only what is on the page goes in the key.
+    h += '<div class="swm-day-key">';
+    var done = {};
+    ['slept', 'off', 'counting', 'held', 'closed', 'hold', 'nodata'].forEach(function(k) {
+      if (!seen[k] || done[SwmReport.kinds[k].label]) return;
+      done[SwmReport.kinds[k].label] = 1;
+      h += '<span><i class="swm-seg swm-k-' + k + '"></i>' + SwmReport.kinds[k].label + '</span>';
+    });
+    if (seen.fail) h += '<span><i class="swm-fail"></i>' + "_(Sleep attempt failed)_" + '</span>';
+    h += '</div>';
+
+    h += '<div class="swm-chart-note"><label><input type="checkbox" onchange="SwmReport.showNet=this.checked;SwmReport.render()"' +
+         (net ? ' checked' : '') + '> ' + "_(Show network traffic)_" + '</label>';
+    if (net) {
+      h += ' &middot; ' + (d.netLimit > 0
+        ? "_(the dashed line is your limit of)_ " + d.netLimit + ' KB/s'
+        : "_(no network limit is set, so traffic never stops sleep)_");
+    }
+    return h + '</div></div>';
+  },
+
+  /* Whether to draw the traffic line. It earns its space only when traffic
+   * can stop sleep - a limit is set - or did, in this period. Otherwise it is
+   * a wiggle that explains nothing, so it waits behind the tick box. */
+  netWanted: function(d) {
+    if (SwmReport.showNet !== null) return SwmReport.showNet;
+    return d.netLimit > 0 || ((d.blockers || {}).network || 0) > 0;
+  },
+
+  /* One day's traffic on the day's own axis, a thin line under its bar.
+   *
+   * Log scale: traffic spans five orders of magnitude, and on a linear axis a
+   * 100 KB/s limit under a 66,000 KB/s peak is invisible - the one
+   * relationship the line exists to show. The line breaks where the record
+   * does, rather than drawing a stroke across hours nothing was measured. */
+  sparkline: function(d, day) {
+    var pts = (d.net || []).filter(function(p) { return p[0] >= day.start && p[0] < day.end; });
+    if (pts.length < 2) return '';
+    var peak = 0;
+    (d.net || []).forEach(function(p) { if (p[1] > peak) peak = p[1]; });
+    var W = 1000, H = 100, len = Math.max(1, day.end - day.start);
+    var top = Math.log(Math.max(peak, d.netLimit || 0, 10) + 1) * 1.05;
+    var yOf = function(kbs) { return (H - Math.log(kbs + 1) / top * H).toFixed(1); };
+    var xOf = function(t) { return ((t - day.start) / len * W).toFixed(1); };
+
+    var segs = [], cur = [], prevT = 0, step = (d.netStep || 60) * 2.5;
+    pts.forEach(function(p) {
+      if (cur.length && p[0] - prevT > step) { segs.push(cur); cur = []; }
+      cur.push(xOf(p[0]) + ',' + yOf(p[1]));
+      prevT = p[0];
+    });
+    if (cur.length > 1) segs.push(cur);
+
+    var h = '<div class="swm-day-net"><span class="swm-day-head">' + "_(network)_" + '</span>' +
+            '<span class="swm-day-track"><svg viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none">';
+    if (d.netLimit > 0) {
+      var y = yOf(d.netLimit);
+      h += '<line class="swm-net-limit" x1="0" y1="' + y + '" x2="' + W + '" y2="' + y + '"/>';
+    }
+    segs.forEach(function(sg) {
+      if (sg.length > 1) h += '<polyline class="swm-net-line" points="' + sg.join(' ') + '"/>';
+    });
+    return h + '</svg></span></div>';
+  },
+
+  /* Ranked by minutes, because one four-hour block and four one-minute
+   * interruptions are different problems and only minutes tell them apart.
+   *
+   * Only minutes when sleep was PERMITTED are in this tally, so the schedule
+   * never appears as a bar and every percentage is out of the time sleep was
+   * actually on offer. "Why isn't it sleeping?" only has an answer during the
+   * hours it was allowed to - outside them the answer is "you told it not to",
+   * which the findings say once in words instead. */
+  causes: function(d) {
+    var b = d.blockers || {}, keys = Object.keys(b);
+    var head = '<div class="swm-rep-sect">' + "_(What kept it awake)_" +
+               ' <span class="swm-rep-sub">' + "_(measured over the)_ " + SwmReport.dur(d.eligible || 0) +
+               ' _(when sleep was allowed)_</span></div>';
+    if (!keys.length) {
+      // Nothing blocked while sleep was allowed - either it slept, or the
+      // window never opened. Both deserve a sentence, not an empty area that
+      // reads as a page failing to load.
+      if (!d.eligible) return head + '<div class="swm-rep-empty">' +
+        "_(Sleep was never allowed during this period, so there is nothing to blame)_." + '</div>';
+      return head + '<div class="swm-rep-empty">' +
+        "_(Nothing blocked it while sleep was allowed)_." + '</div>';
+    }
+    var max = 0, total = Math.max(1, d.eligible || 1);
+    keys.forEach(function(k) { if (b[k] > max) max = b[k]; });
+    var h = head + '<div class="swm-bars">';
+    keys.forEach(function(k) {
+      h += '<div class="swm-bar-row"><span class="swm-bar-name">' + SwmReport.name(k) + '</span>' +
+           '<span class="swm-bar"><i style="width:' + (b[k] / max * 100).toFixed(1) + '%"></i></span>' +
+           '<span class="swm-bar-val">' + SwmReport.dur(b[k]) +
+           ' <span style="opacity:.6">' + Math.round(b[k] * 100 / total) + '%</span></span></div>';
+    });
+    return h + '</div>';
+  }
+};
+
+$(function() {
+  $('input[name=swmDays]').on('change', function() {
+    SwmReport.days = +$(this).val();
+    $('#swm-rep-body').html('<span style="opacity:.6">' + "_(reading the trace)_" + '...</span>');
+    SwmReport.load();
+  });
+  SwmReport.load();
+});
+</script>\n
+<div id="swm-expwrap" class="swm-sumwrap" onclick="if(event.target===this)SwmExport.close()">
+  <div class="swm-sumbox">
+    <div class="swm-sumhead">
+      <b>_(Export for AI help)_</b>
+      <span class="swm-sumnote" id="swm-exp-period"></span>
+      <a href="#" class="swm-sumclose" onclick="SwmExport.close();return false">&#10005;</a>
+    </div>
+    <textarea id="swm-exptext" class="swm-sumtext" readonly spellcheck="false"></textarea>
+    <div id="swm-explegend" class="swm-sumlegend"></div>
+    <div class="swm-sumfoot">
+      <label id="swm-expnameswrap" style="display:none"><input type="checkbox" id="swm-expnames" onchange="SwmExport.load()"> _(include real names)_</label>
+      <span class="swm-sumgrow"></span>
+      <input type="button" id="swm-expcopy" value="_(Copy)_" onclick="SwmExport.copy()">
+      <input type="button" value="_(Download .md)_" onclick="SwmExport.download()">
+      <input type="button" value="_(Close)_" onclick="SwmExport.close()">
+    </div>
+  </div>
+</div>
+
+<script>
+var SwmExport = {
+  url: '/plugins/<?=$swm?>/include/exportdata.php',
+
+  open: function() { $('#swm-expwrap').css('display', 'flex'); SwmExport.load(); },
+  close: function() { $('#swm-expwrap').hide(); },
+
+  load: function() {
+    // The export honours the period selected on the tab above it, so what you
+    // export is what you were just looking at.
+    var names = $('#swm-expnames').is(':checked') ? 1 : 0;
+    $('#swm-exptext').val("_(collecting everything the plugin knows)_...");
+    $.getJSON(SwmExport.url + '?days=' + SwmReport.days + '&names=' + names, function(d) {
+      $('#swm-exptext').val(d.text || '');
+      $('#swm-exp-period').text(d.days === 1 ? "_(last 24 hours)_" : "_(last)_ " + d.days + " _(days)_");
+      $('#swm-expnameswrap').toggle((d.maskable || 0) > 0);
+      SwmExport.legend(d.legend || []);
+    }).fail(function() {
+      $('#swm-exptext').val("_(The export could not be built.)_");
+      SwmExport.legend([]);
+    });
+  },
+
+  /* The legend is the key that undoes the masking: on screen, never in the
+   * text box, because the box is what gets copied and downloaded. */
+  legend: function(rows) {
+    var el = $('#swm-explegend');
+    if (!rows.length) { el.hide().empty(); return; }
+    var h = '<div class="swm-sumlegend-head">' +
+            "_(What the placeholders mean - shown here only, never exported)_" + '</div><div>';
+    rows.forEach(function(r) {
+      h += '<span class="swm-sumpair"><code>' + SwmReport.esc(r.pseudo) + '</code> = ' +
+           SwmReport.esc(r.real) + '</span>';
+    });
+    el.html(h + '</div>').show();
+  },
+
+  copy: function() {
+    var ta = document.getElementById('swm-exptext');
+    ta.removeAttribute('readonly'); ta.select(); ta.setSelectionRange(0, 9999999);
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) {}
+    ta.setAttribute('readonly', 'readonly');
+    if (!ok && navigator.clipboard) navigator.clipboard.writeText(ta.value).then(function() {
+      $('#swm-expcopy').val("_(Copied)_");
+    });
+    if (ok) $('#swm-expcopy').val("_(Copied)_");
+    setTimeout(function() { $('#swm-expcopy').val("_(Copy)_"); }, 2000);
+  },
+
+  /* Built from the preview box itself, so what was previewed is byte-for-byte
+   * what lands on disk - a second server render could differ, if only by a
+   * minute of countdown. */
+  download: function() {
+    var blob = new Blob([document.getElementById('swm-exptext').value], {type: 'text/markdown'});
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    var d = new Date();
+    var pad = function(n) { return (n < 10 ? '0' : '') + n; };
+    a.download = 'sleep-diagnosis-' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '.md';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(a.href);
+  }
+};
+$(document).on('keydown', function(e) { if (e.key === 'Escape') SwmExport.close(); });
+</script>

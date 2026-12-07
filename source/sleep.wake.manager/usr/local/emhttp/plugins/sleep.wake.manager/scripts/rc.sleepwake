@@ -1,0 +1,18 @@
+#!/bin/bash
+: "${SWM_CFG:=/boot/config/plugins/sleep.wake.manager/sleep.wake.manager.cfg}"
+: "${SWM_BIN:=/usr/local/emhttp/plugins/sleep.wake.manager/scripts/sleepwake}"
+
+enabled() {
+  local s
+  s=$(grep -m1 '^service=' "$SWM_CFG" 2>/dev/null); s=${s#service=}; s=${s#\"}; s=${s%$'\r'}; s=${s%\"}
+  # 3 is monitor: it runs everything and acts on nothing, so it still needs
+  # the daemon. Only Off means do not start.
+  [[ $s == 1 || $s == 2 || $s == 3 ]]
+}
+
+case "$1" in
+  start) enabled && "$SWM_BIN" start ;;
+  stop) "$SWM_BIN" stop ;;
+  restart) "$SWM_BIN" stop; sleep 1; enabled && "$SWM_BIN" start ;;
+  *) echo "Usage: $(basename "$0") start|stop|restart" ;;
+esac

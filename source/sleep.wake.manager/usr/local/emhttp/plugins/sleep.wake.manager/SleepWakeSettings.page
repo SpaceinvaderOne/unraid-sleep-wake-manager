@@ -1,0 +1,1691 @@
+Menu="SleepWake:4"
+Title="Settings"
+Tag="cog"
+---
+<?PHP
+/* Sleep & Wake Manager - Settings tab. GPL-2.0. Replaces Dynamix S3 Sleep by Ronald van den Berg (bonienl). */
+$swm  = 'sleep.wake.manager';
+$cfg  = parse_plugin_cfg($swm);
+$days = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+// "Installed" per Unraid's own markers (the RAM plugin dir lingers until
+// reboot after removal, so it is not a reliable signal).
+$legacy    = is_file('/var/log/plugins/dynamix.s3.sleep.plg') || is_file('/boot/config/plugins/dynamix.s3.sleep.plg');
+$legacyCfg = is_file('/boot/config/plugins/dynamix.s3.sleep/dynamix.s3.sleep.cfg');
+// Unraid's prepend requires csrf_token on every POST, so hand the current
+// token to our JS (status.php also serves it as a fallback).
+$swmCsrf = (string)(@parse_ini_file('/var/local/emhttp/var.ini')['csrf_token'] ?? '');
+require_once "$docroot/plugins/$swm/include/swm-common.php";
+$swmCurList = swm_currencies();
+$swmCurCode = $cfg['powerCurrency'] !== '' ? $cfg['powerCurrency'] : swm_detect_currency();
+
+/* Register the Array Operation sleep button. The old plugin's uninstall
+ * removes the shared [display] sleep= key entirely, so re-assert it here
+ * whenever it is missing or still points at the old plugin. Idempotent. */
+if (!$legacy) {
+  $dyn = '/boot/config/plugins/dynamix/dynamix.cfg';
+  $want = "plugins/$swm/Sleep.php";
+  $lines = @file($dyn, FILE_IGNORE_NEW_LINES) ?: [];
+  $cur = null; $sect = '';
+  foreach ($lines as $i => $l) {
+    if (preg_match('/^\[(.+)\]/', $l, $m)) $sect = $m[1];
+    if ($sect === 'display' && preg_match('/^sleep="?([^"]*)"?/', $l, $m)) { $cur = $m[1]; $curLine = $i; }
+  }
+  if ($cur !== $want) {
+    if ($cur === null) {
+      $out = []; $done = false;
+      foreach ($lines as $l) {
+        $out[] = $l;
+        if (!$done && preg_match('/^\[display\]/', $l)) { $out[] = "sleep=\"$want\""; $done = true; }
+      }
+      if (!$done) { $out[] = '[display]'; $out[] = "sleep=\"$want\""; }
+      $lines = $out;
+    } else {
+      $lines[$curLine] = "sleep=\"$want\"";
+    }
+    @file_put_contents($dyn, implode("\n", $lines)."\n");
+  }
+}
+
+/* Only the physical ports and any bonds. Everything above them - br0, VLAN
+ * sub-interfaces, and docker's br-<network id> bridges - is a subset that can
+ * only under-count: on a box with macvlan docker networks, br0 misses their
+ * traffic entirely. A bond is the right level because it aggregates its
+ * slaves, so it keeps working whichever port the cable is in. */
+exec("ifconfig -s 2>/dev/null | awk '/^(bond[0-9]+|eth[0-9]+)[[:space:]]/{print \$1}'", $sPorts);
+if (!$sPorts) $sPorts = ['eth0'];
+sort($sPorts, SORT_NATURAL);
+
+/* Never silently move someone off a setting they chose: if their saved
+ * interface is not in the list any more, keep offering it, flagged. */
+$swmNetCur = (string)($cfg['netInterface'] ?? '');
+if ($swmNetCur === '') {
+  /* Unset on a fresh install: pick the same interface the daemon would - the
+   * bond if there is one, otherwise the first physical port. */
+  $swmNetCur = $sPorts[0];
+  foreach ($sPorts as $swmP) { if (strncmp($swmP, 'bond', 4) === 0) { $swmNetCur = $swmP; break; } }
+}
+$swmNetOdd = !in_array($swmNetCur, $sPorts, true);
+$swmNetOddName = $swmNetOdd ? $swmNetCur : null;
+if ($swmNetOdd) $sPorts[] = $swmNetCur;
+
+/* Watching one port of a bond is a trap: on the common active-backup setup the
+ * counters only move on whichever port the cable is in, so monitoring the other
+ * one sees a permanently idle network. Find the aggregate above it, if any. */
+$swmNetSlaveOf = '';
+$swmNetIf = $swmNetCur;
+if ($swmNetIf !== '') {
+  foreach (glob('/sys/class/net/*') ?: [] as $swmCand) {
+    $swmName = basename($swmCand);
+    if ($swmName === $swmNetIf) continue;
+    $swmSlaves = @file_get_contents("$swmCand/bonding/slaves");
+    if ($swmSlaves && in_array($swmNetIf, preg_split('/\s+/', trim($swmSlaves)), true)) { $swmNetSlaveOf = $swmName; break; }
+    if (is_dir("$swmCand/brif/$swmNetIf")) { $swmNetSlaveOf = $swmName; break; }
+  }
+}
+
+/* WOL capability: letters supported by the first physical NIC */
+$wolMeanings = ['g'=>'Magic packet (recommended)','b'=>'Broadcast','m'=>'Multicast','u'=>'Unicast','p'=>'PHY activity','a'=>'ARP','s'=>'SecureOn password','d'=>'Disable WOL'];
+$wolSupported = '';
+foreach ($sPorts as $p) {
+  if (substr($p,0,3) == 'eth') {
+    exec('ethtool '.escapeshellarg($p)." 2>/dev/null | awk -F': ' '/Supports Wake-on/{print \$2}'", $wo);
+    $wolSupported = trim($wo[0] ?? '');
+    break;
+  }
+}
+if (!$wolSupported) $wolSupported = 'gbmup';
+
+/* VM policy table, pre-rendered so the Markdown pass cannot dissect it */
+$vms = [];
+exec("virsh list --all --name 2>/dev/null", $vmNames);
+foreach (array_filter($vmNames ?? []) as $vm) {
+  exec("virsh dumpxml ".escapeshellarg($vm)." 2>/dev/null | grep -c '<hostdev'", $hd);
+  $vms[$vm] = ((int)($hd[0] ?? 0)) > 0;
+  unset($hd);
+}
+$pmap = [];
+foreach (array_filter(explode(',', $cfg['vmPolicies'])) as $e) { [$n,$p] = array_pad(explode('=',$e,2),2,''); $pmap[$n] = $p; }
+$vmRows = '';
+foreach ($vms as $vm => $pass) {
+  $cur = $pmap[$vm] ?? ($pass ? 'block' : 'pause');
+  $opts = '';
+  foreach (['pause'=>'Pause & resume','shutdown'=>'Shutdown & restart','block'=>'Block sleep','ignore'=>'Ignore'] as $v => $l) {
+    $opts .= '<option value="'.$v.'"'.($cur==$v?' selected':'').'>'._($l).'</option>';
+  }
+  // Emit real dt/dd pairs so the VM rows inherit Unraid's own definition-list
+  // grid and line up exactly with every other section.
+  $vmRows .= '<dt>'.htmlspecialchars($vm)
+    .($pass ? ' <span class="swm-badge">'._('passthrough detected').'</span>' : '').'</dt>'
+    .'<dd><select class="swm-vmpol" data-vm="'.htmlspecialchars($vm).'">'.$opts.'</select></dd>';
+}
+/* Plain quantities, deliberately with no "quiet" or "busy" wording. Those words
+ * describe a server's character, but the number is a threshold, so they invite
+ * people to answer the wrong question. Somebody not actively doing anything
+ * thinks "quiet" and picks 25 or 50, and an idle Unraid box with containers,
+ * Connect, Tailscale and mDNS already chatters at 5-50 KB/s. The label that
+ * sounds right is one their machine can never stay under, and the quieter
+ * the option sounds, the harder sleeping actually becomes.
+ *
+ * Real work sits far above all of these (1080p stream ~0.5-1.5 MB/s, SMB
+ * transfer ~110 MB/s), which is what this setting has to separate. */
+$netPresets = ['' => 'Off - ignore network traffic', '25' => '25 KB/s', '50' => '50 KB/s',
+               '100' => '100 KB/s', '250' => '250 KB/s', '1000' => '1 MB/s'];
+
+/* What this server has actually been measured doing while sleep was allowed.
+ * It is the one figure a user cannot work out for themselves, so it goes at the
+ * top of the list as a real choice rather than a guess. */
+/* A collapsed section holding a non-default value says so on its header, so
+ * nobody changes a setting and then cannot find where it went. The map is
+ * checked against the page's own fields by tests/test_pages.sh, so adding a
+ * setting and forgetting to place it here is caught rather than silently
+ * mis-counted. */
+/* vmPolicies is deliberately absent: the page writes an entry for every VM on
+ * the machine, so it differs from the shipped empty default on any server that
+ * has VMs at all, whether or not anybody chose anything. */
+$swmSectFields = [
+  'jobs'   => ['wakeForTasks', 'wakeLeadMinutes', 'checkMover'],
+  'vms'    => ['vmMode'],
+  'pre'    => ['gpuFix', 'gpuFailMode', 'wolOptions', 'preUserScripts', 'userScriptWarnMinutes',
+               'userScriptCeiling', 'preScript', 'preFailMode', 'preTimeout', 'wolRelaySleep'],
+  'post'   => ['autoneg', 'dhcpRenew', 'restartContainers', 'healthCheck', 'postUserScripts',
+               'postScript', 'wolRelayWake', 'holdoff', 'notify'],
+  'energy' => ['powerIdleW', 'powerSleepW', 'powerRate', 'powerCurrency', 'powerCurrencySymbol'],
+  'adv'    => ['wolOptions', 'notify', 'monitorMode', 'debug'],
+];
+$swmDefaults = @parse_ini_file("$docroot/plugins/$swm/default.cfg") ?: [];
+$swmTouched = [];
+foreach ($swmSectFields as $swmSect => $swmFields) {
+  // A section whose feature is switched off has nothing to find, so it gets no
+  // badge however far its values are from the defaults.
+  if ($swmSect === 'vms' && ($cfg['vmMode'] ?? '') === 'ignore') continue;
+  $swmN = 0;
+  foreach ($swmFields as $swmF) {
+    if (!array_key_exists($swmF, $swmDefaults)) continue;
+    if ((string)($cfg[$swmF] ?? '') !== (string)$swmDefaults[$swmF]) $swmN++;
+  }
+  if ($swmN) $swmTouched[$swmSect] = $swmN;
+}
+
+/* Which NVIDIA cards this machine has, and whose each one is right now. The
+ * daemon owns the detection (driver binding plus vfio-pci.cfg); this only
+ * turns its answer into sentences. Pre-rendered to one string so the Markdown
+ * pass cannot dissect it. */
+$swmGpuNote = '';
+exec("$docroot/plugins/$swm/scripts/sleepwake gpus 2>/dev/null", $swmGpuOut);
+$swmGpuSeen = false;
+foreach ($swmGpuOut as $swmGpuLine) {
+  $swmG = explode("\t", $swmGpuLine, 3);
+  if (count($swmG) !== 3) continue;
+  $swmGpuSeen = true;
+  $swmGN = '<b>'.htmlspecialchars($swmG[2]).'</b>';
+  switch ($swmG[1]) {
+    case 'host':
+      $swmGpuNote .= '<span class="swm-live">'.$swmGN.' '._("is using the NVIDIA driver on this server, so it's the card this fix exists for").'.'
+        .($cfg['gpuFix'] !== 'yes' ? ' <span class="swm-check-bad">'._("Turn it on unless you've tested that sleep survives without it").'.</span>' : '')
+        .'</span>';
+      break;
+    case 'vmnow':
+      $swmGpuNote .= '<span class="swm-live">'.$swmGN.' '._("is inside a VM right now. If containers use it when that VM is off, this fix still applies then")
+        .'.</span>';
+      break;
+    case 'vm':
+      $swmGpuNote .= '<span class="swm-live">'.$swmGN.' '._("is reserved for VM passthrough, so this fix doesn't touch it. What happens to that VM around sleep is set under")
+        .' <b>'._("VM handling").'</b>.</span>';
+      break;
+    case 'nodriver':
+      $swmGpuNote .= '<span class="swm-live">'.$swmGN.' '._("was found, but the NVIDIA driver plugin isn't installed, so there's nothing loaded that sleep could break. Leave this off")
+        .'.</span>';
+      break;
+  }
+}
+if (!$swmGpuSeen) {
+  $swmGpuNote = '<span class="swm-live">'._("No NVIDIA card was found in this server. AMD and Intel GPUs don't need this, so leave it off").'.</span>';
+}
+
+$swmFloor = null;
+/* The measured preset, from THE floor - the same function as the Report tab,
+ * the Status advice and the export, over the last 24 hours of the RAM trace.
+ * Separate arithmetic here (mean, peak x 2) would disagree with every other
+ * page by up to a factor of ten. */
+require_once "$docroot/plugins/$swm/include/report.php";
+$swmNfS = swm_report_floor(swm_report_samples(['/var/run/sleep.wake.manager/trace'], time() - 86400, time()));
+if ($swmNfS && $swmNfS['samples'] >= 30) {
+  $swmFloor = $swmNfS;
+  $netPresets = [(string)$swmFloor['suggest'] =>
+    sprintf('Measured for this server: %d KB/s', $swmFloor['suggest'])] + $netPresets;
+}
+$netIsPreset = array_key_exists((string)$cfg['netThresholdKB'], $netPresets);
+
+/* Pools (grouped by base name: cache, cache2, cache3 -> "cache") and assigned devices */
+$assigned = []; $pools = [];
+$secName = '';
+foreach (@file('/var/local/emhttp/disks.ini') ?: [] as $line) {
+  if (preg_match('/^name="(.*)"/', $line, $m)) $secName = $m[1];
+  if (preg_match('/^device="(.+)"/', $line, $m)) $assigned[$m[1]] = true;
+  if (preg_match('/^type="Cache/', $line) && $secName !== '') {
+    $base = rtrim($secName, '0123456789');
+    if ($base === '') $base = $secName;
+    $pools[$base] = ($pools[$base] ?? 0) + 1;
+  }
+}
+/* Array slots offered as sleep exclusions, with enough on each row to tell them
+ * apart. Its own file because it has real edge cases - empty slots, spun-down
+ * disks - and belongs somewhere a test can reach it. */
+require_once "$docroot/plugins/$swm/include/arraydisks.php";
+$arrayDisks = swm_array_disks();
+$arrayExcl = array_filter(explode(',', $cfg['arrayExclude'] ?? ''));
+$poolSel = array_filter(explode(',', $cfg['checkPoolList']));
+$poolAll = $cfg['checkPoolList'] === 'all';
+
+/* Unassigned whole disks for the extra-disks picker: no partitions, no
+ * dm/md/wwn/eui aliases, no assigned devices, and not the Unraid license
+ * flash (identified by its UNRAID filesystem label - it may be unassigned
+ * on systems that boot internally but keep the key on USB). */
+$licenseDev = '';
+$lbl = (string)@readlink('/dev/disk/by-label/UNRAID');
+if ($lbl) $licenseDev = preg_replace('/p?\d+$/', '', basename($lbl));
+$unassigned = [];
+foreach (glob('/dev/disk/by-id/*') ?: [] as $path) {
+  $id = basename($path);
+  if (strpos($id, '-part') !== false) continue;
+  if (preg_match('/^(wwn-|nvme-eui|dm-|md-|lvm-)/', $id)) continue;
+  $dev = basename((string)@readlink($path));
+  if (!$dev || isset($assigned[$dev]) || isset($unassigned[$dev])) continue;
+  if ($licenseDev !== '' && $dev === $licenseDev) continue;
+  $unassigned[$dev] = preg_replace('/^(ata|usb|scsi|ide|nvme)-/', '', $id);
+}
+$extraSel = array_filter(explode(',', $cfg['extraDisks']));
+
+/* Mirrors swm_us_installed's own check, so the row's disabled state matches
+ * what the daemon itself would do - computed here rather than over AJAX so
+ * the picker button never flashes enabled before JS has run. */
+$usInstalled = is_file('/boot/config/plugins/user.scripts.plg') || is_dir('/boot/config/plugins/user.scripts/scripts');
+?>
+<link rel="stylesheet" href="/plugins/<?=$swm?>/sleepwake.css?v=<?=filemtime("$docroot/plugins/$swm/sleepwake.css")?>">
+<script src="/plugins/<?=$swm?>/schedule-strip.js?v=<?=filemtime("$docroot/plugins/$swm/schedule-strip.js")?>"></script>
+<script src="/plugins/<?=$swm?>/swm-legacy.js?v=<?=filemtime("$docroot/plugins/$swm/swm-legacy.js")?>"></script>
+<script>SwmLegacy.csrf = '<?=htmlspecialchars($swmCsrf)?>';</script>
+
+<form markdown="1" name="swm_settings" method="POST" action="/update.php" target="progressFrame">
+<input type="hidden" name="#file" value="<?=$swm?>/<?=$swm?>.cfg">
+<input type="hidden" name="#include" value="plugins/<?=$swm?>/include/update.sleepwake.php">
+<input type="hidden" name="#command" value="/usr/local/emhttp/plugins/<?=$swm?>/scripts/rc.sleepwake">
+<input type="hidden" name="#arg[1]" value="restart">
+<input type="hidden" name="sleepDays" value="<?=htmlspecialchars($cfg['sleepDays'])?>">
+<input type="hidden" name="sleepWindows" value="<?=htmlspecialchars($cfg['sleepWindows'])?>">
+<input type="hidden" name="wakeTimes" value="<?=htmlspecialchars($cfg['wakeTimes'])?>">
+<input type="hidden" name="wakeForTasks" value="<?=htmlspecialchars($cfg['wakeForTasks'])?>">
+<input type="hidden" name="vmPolicies" value="<?=htmlspecialchars($cfg['vmPolicies'])?>">
+<input type="hidden" name="wolOptions" value="<?=htmlspecialchars($cfg['wolOptions'])?>">
+
+:swm_intro_plug:
+> _(Quick start: set **Execute function** to Sleep and press Apply - the defaults are sensible for most servers. Everything below fine-tunes **when** the server may sleep (Schedule), **what counts as busy** (Idle conditions), and **what happens around** sleeping and waking. Each setting has its own help - click the question mark in the top bar to show all help text)_.
+:end
+
+<div class="swm-section" data-sect="mode" data-open="1" data-hint="_(sleep or shut down, or turn the service off)_">_(Mode)_</div>
+
+_(Execute function)_:
+: <span><span class="swm-inline"><select name="service" id="swm-service" onchange="SwmSettings.modeChanged()">
+  <?=mk_option($cfg['service'], "0", _("Disabled"))?>
+  <?=mk_option($cfg['service'], "1", _("Sleep"))?>
+  <?=mk_option($cfg['service'], "2", _("Shutdown"))?>
+  <?=mk_option($cfg['service'], "3", _("Monitor - watch and report, never sleep"))?>
+  </select></span>
+  <span class="swm-inline" id="swm-monitor-days" style="display:none;margin-top:4px">_(for)_ <select name="monitorDays" style="width:auto">
+  <?foreach ([1,2,3,4,5,6,7] as $swmD):?>
+  <?=mk_option($cfg['monitorDays'] ?: '2', (string)$swmD, $swmD == 1 ? _('1 day') : $swmD.' '._('days'))?>
+  <?endforeach;?>
+  </select> <span style="opacity:.6">_(then it stops and tells you what it found)_</span></span></span>
+
+:swm_mode_plug:
+> _(Sleep suspends to RAM and can wake automatically. Shutdown powers the server off completely. This is the default for your sleep windows - each window under Schedule can choose Sleep or Shut down for itself, so a server can sleep during the day and power off overnight. Disabled stops the background service entirely; the Sleep now button keeps working)_.
+>
+> _(Monitor is the one to start with. It watches everything exactly as Sleep does, works out when the server would have slept or shut down, and records what stopped it - but never actually does either. Leave it for a couple of days, read what it found on the Status tab, then switch to Sleep. It saves configuring forty settings and waiting a night to find out whether you guessed right)_.
+>
+> _(For a shutdown the wake alarm is still set beforehand, and most motherboards can power on from it - look for "Wake on RTC", "Resume by Alarm" or "RTC Alarm Power On" in the BIOS. Wake-on-LAN from a full power-off usually works too)_.
+>
+> _(The usual reason neither works from a shutdown is an energy-saving option in the BIOS, often called ErP or EuP. It cuts standby power to the clock and the network card, which stops both of them being able to switch the machine on. If your server will wake from Sleep but not from Shutdown, that's the setting to look for)_.
+:end
+
+<div class="swm-section" data-sect="sched" data-open="1" data-hint="_(when it may sleep, when it should wake)_">_(Schedule)_</div>
+
+_(Sleep allowed during)_:
+: <span class="swm-g" data-g="_(When it may sleep)_"></span><span><span id="swm-winrows"></span><span class="swm-inline"><a href="#" id="swm-addwin">&#65291; _(add sleep window)_</a> <span style="opacity:.6">_(no windows = always allowed)_</span></span></span>
+
+<div id="swm-strip" class="swm-strip"></div>
+<div class="swm-strip-labels"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>
+<div class="swm-live swm-projection" id="swm-projection">&nbsp;</div>
+<div class="swm-schedwarn" id="swm-schedwarn"></div>
+
+:swm_window_plug:
+> _(The server only puts itself to sleep inside these windows (green on the strip, brown for a shutdown window). Drag across the strip to paint a window - a drag that touches an existing window extends it, including across midnight, so painting 23:00 to the right edge and then the left edge to 05:00 gives one 23:00-05:00 window. You can have several windows, e.g. a midday quiet period as well as overnight; remove one with its cross, or fine-tune the times in the rows. Each window can also be limited to particular days, e.g. a weekend lie-in or weekday-only nights - set that per window using the days selector in its row; the Days setting below still has the final say, so a day switched off there's never allowed regardless of any window)_.
+>
+> _(Each window can also choose what happens in it. Default follows Execute function above; Sleep and Shut down override it for that window alone, so a server beside your desk can sleep after 15 minutes in the day and power off overnight for a smart plug to switch on again. The idle box gives that window its own countdown; leave it blank to use Idle time before sleep)_.
+>
+> _(A server that is already asleep cannot shut itself down, so when a shutdown window follows a sleep one the plugin sets its wake alarm for one idle-time before the shutdown window opens. The server wakes, finds itself idle, and shuts down as the window opens. That wake skips the usual hold-off after waking, but everything else is the ordinary countdown: if somebody starts using the server it stays up exactly as it always would. Untick "wake the server to shut it down" on a shutdown window and a sleeping server simply stays asleep until something else wakes it)_.
+:end
+
+_(Days)_:
+: <span id="swm-days">
+  <?foreach ($days as $i => $d):?>
+  <span class="swm-daychip<?=(strpos(",{$cfg['sleepDays']},", ",$i,") === false) ? ' off' : ''?>"><?=_($d)?></span>
+  <?endforeach;?>
+  </span>
+
+:swm_days_plug:
+> _(Click a day to toggle it. On crossed-out days the server never puts itself to sleep)_.
+:end
+
+_(Wake the server automatically)_:
+: <span class="swm-g" data-g="_(Waking up)_"></span><span><span id="swm-wakes"></span><a href="#" id="swm-addwake">&#65291; _(add wake time)_</a></span>
+
+:swm_wake_plug:
+> _(Optional wake-up alarms using the motherboard clock (RTC). Add up to four times - at sleep, the next upcoming one is programmed. The label is just a note that appears in the activity log, e.g. "backup". Works for Shutdown mode too if your BIOS supports wake-on-RTC)_.
+:end
+
+_(Minimum useful sleep)_:
+: <span class="swm-inline"><input type="number" name="minSleep" min="0" max="720" value="<?=$cfg['minSleep']?>" class="narrow"> _(minutes)_</span>
+
+:swm_minsleep_plug:
+> _(If the next wake alarm is closer than this when the server is about to sleep, it stays awake instead - sleeping for a few minutes isn't worth it)_.
+:end
+
+_(Safety wake after)_:
+: <span class="swm-inline"><input type="number" name="maxSleepHours" min="0" max="168" value="<?=$cfg['maxSleepHours']?>" class="narrow"> _(hours)_ <span style="opacity:.6">_(0 = off)_</span></span>
+
+:swm_maxsleep_plug:
+> _(Sets an extra wake alarm this many hours after your server goes to sleep or shuts down. It's off by default. Set a number of hours if you want a backup alarm even when no wake time is set)_.
+>
+> _(0 turns off only this safety wake. Scheduled wake times, wakes for Unraid jobs and wakes before a shutdown window still apply. Your motherboard must support waking by its hardware clock, including from shutdown if you use that. Test waking before relying on it)_.
+:end
+
+<div class="swm-section" data-sect="jobs" data-open="0" data-hint="_(never skip a parity check or the mover because the server was asleep)_">_(Unraid's own jobs)_</div>
+
+_(Never sleep during)_:
+: <span class="swm-g" data-g="_(While they are running)_"></span><span><label><input type="checkbox" checked disabled> _(Parity check / rebuild / clear (always on))_</label>
+  <label><input type="checkbox" name="checkMover" value="yes" <?=$cfg['checkMover']=='yes'?'checked':''?>> _(Mover running)_</label></span>
+
+:swm_maint_plug:
+> _(Parity operations always block sleep - that isn't configurable, on purpose. The mover check can be disabled if you prefer)_.
+:end
+
+_(Wake in time for)_:
+: <span class="swm-g" data-g="_(Before they are due)_"></span><span id="swm-tasks"><span style="opacity:.6">_(loading)_...</span></span>
+
+_(Wake lead time)_:
+: <span class="swm-inline"><input type="number" name="wakeLeadMinutes" min="0" max="180" value="<?=$cfg['wakeLeadMinutes']?>" class="narrow"> _(minutes before the task is due)_</span>
+
+:swm_tasks_plug:
+> _(Wakes the server ahead of any ticked Unraid schedule - the mover, a scheduled parity check, the weekly update check - so a sleeping server never misses it. Sleep is still allowed right up until then; this only adds another wake alarm, worked out from that task's own schedule. The lead time is a head start so the server is fully awake, not just stirring, by the time the task needs to run)_.
+:end
+
+<div class="swm-section" data-sect="idle" data-open="1" data-hint="_(disks, network traffic, sessions, Plex, Emby and Jellyfin streaming)_">_(Idle conditions)_</div>
+
+_(Idle time before sleep)_:
+: <span class="swm-g" data-g="_(How long to wait)_"></span><span class="swm-inline"><input type="number" name="idleMinutes" min="1" max="720" value="<?=$cfg['idleMinutes']?>" class="narrow"> _(minutes)_</span>
+
+:swm_idle_plug:
+> _(The server sleeps after everything below has been quiet for this long. Any activity restarts the countdown)_.
+:end
+
+_(Wait for array disk inactivity)_:
+: <span class="swm-g" data-g="_(Disks)_"></span><select name="checkArray" id="swm-checkarray" onchange="SwmSettings.reveals()">
+  <?=mk_option($cfg['checkArray'], "yes", _("Yes"))?>
+  <?=mk_option($cfg['checkArray'], "some", _("Yes, except some disks"))?>
+  <?=mk_option($cfg['checkArray'], "no", _("No"))?>
+  </select>
+
+:swm_array_plug:
+> _(Require the parity and data disks to be idle before sleep. Idle means spun down and/or no read/write activity, depending on the Device activity monitoring setting under Advanced - so this works even for disks that never spin down (use Counters only there))_.
+:end
+
+_(Disks to ignore)_:
+: <span id="swm-arrayexclude">
+  <input type="hidden" name="arrayExclude" value="<?=htmlspecialchars($cfg['arrayExclude'] ?? '')?>">
+  <?if ($arrayDisks || $arrayExcl):?>
+  <?foreach ($arrayDisks as $swmSlot => $swmInfo):?>
+  <label class="swm-wolopt" title="<?=htmlspecialchars($swmInfo['id'])?>"><input type="checkbox" data-slot="<?=htmlspecialchars($swmSlot)?>" <?=in_array($swmSlot, $arrayExcl) ? 'checked' : ''?>> <?=htmlspecialchars($swmSlot)?> <span style="opacity:.6">&mdash; <?=$swmInfo['label']?></span></label>
+  <?endforeach;?>
+  <?foreach ($arrayExcl as $swmSlot):?>
+  <?if (!isset($arrayDisks[$swmSlot])):?>
+  <label class="swm-wolopt"><input type="checkbox" data-slot="<?=htmlspecialchars($swmSlot)?>" checked> <?=htmlspecialchars($swmSlot)?> <span style="opacity:.6">(_(not currently present)_)</span></label>
+  <?endif;?>
+  <?endforeach;?>
+  <span style="opacity:.6;display:block;margin-top:6px">_(Ticked disks are ignored - the server may suspend while one of them is being written to)_.</span>
+  <?else:?>
+  <span style="opacity:.6">_(no array disks found)_</span>
+  <?endif;?>
+  </span>
+
+_(Wait for pool inactivity)_:
+: <span id="swm-pools">
+  <input type="hidden" name="checkPoolList" value="<?=htmlspecialchars($cfg['checkPoolList'])?>">
+  <?if ($pools):?>
+  <?foreach ($pools as $pname => $ndev):?>
+  <label class="swm-wolopt"><input type="checkbox" data-pool="<?=htmlspecialchars($pname)?>" <?=($poolAll || in_array($pname, $poolSel)) ? 'checked' : ''?>> <?=htmlspecialchars($pname)?> (<?=$ndev?> <?=$ndev == 1 ? _('device') : _('devices')?>)</label>
+  <?endforeach;?>
+  <?else:?>
+  <span style="opacity:.6">_(no pools found)_</span>
+  <?endif;?>
+  </span>
+
+:swm_pools_plug:
+> _(Tick the pools that must be idle before sleep. Pools are usually SSDs that never spin down, so idleness is judged by read/write activity - leave a pool unticked if it's always busy, e.g. the one running Docker or VMs)_.
+:end
+
+_(Also monitor unassigned disks)_:
+: <span id="swm-extradisks">
+  <input type="hidden" name="extraDisks" value="<?=htmlspecialchars($cfg['extraDisks'])?>">
+  <?if ($unassigned || $extraSel):?>
+  <?foreach ($unassigned as $dev => $id):?>
+  <label class="swm-wolopt"><input type="checkbox" data-dev="<?=htmlspecialchars($dev)?>" <?=in_array($dev, $extraSel) ? 'checked' : ''?>> <?=htmlspecialchars($id)?> (<?=htmlspecialchars($dev)?>)</label>
+  <?endforeach;?>
+  <?foreach ($extraSel as $dev):?>
+  <?if (!isset($unassigned[$dev])):?>
+  <label class="swm-wolopt"><input type="checkbox" data-dev="<?=htmlspecialchars($dev)?>" checked> <?=htmlspecialchars($dev)?> <span style="opacity:.6">(_(not currently present)_)</span></label>
+  <?endif;?>
+  <?endforeach;?>
+  <?else:?>
+  <span style="opacity:.6">_(none found)_</span>
+  <?endif;?>
+  </span>
+
+:swm_extradisks_plug:
+> _(Disks outside the array and pools (unassigned devices) that should also be idle before sleep. Tick the ones you actually use; whole disks only, partitions aren't listed)_.
+:end
+
+_(Network must be quieter than)_:
+: <span class="swm-g" data-g="_(Network)_"></span><span><span class="swm-inline"><select id="swm-netpreset" style="width:auto">
+  <?foreach ($netPresets as $v => $l):?>
+  <option value="<?=$v?>"<?=$netIsPreset && (string)$cfg['netThresholdKB'] === (string)$v ? ' selected' : ''?>><?=_($l)?></option>
+  <?endforeach;?>
+  <option value="custom"<?=$netIsPreset ? '' : ' selected'?>>_(Custom)_...</option>
+  </select><input type="number" name="netThresholdKB" min="0" value="<?=htmlspecialchars($cfg['netThresholdKB'])?>" class="narrow" style="<?=$netIsPreset ? 'display:none' : ''?>"> <span id="swm-netunit" style="<?=$netIsPreset ? 'display:none' : ''?>">KB/s</span> <span class="swm-live-inline" id="swm-netlive"></span></span>
+  <span class="swm-inline" style="display:flex;margin-top:4px">_(on)_ <select name="netInterface" style="width:auto">
+  <?foreach ($sPorts as $port):?>
+  <?=mk_option(htmlspecialchars($swmNetCur), htmlspecialchars($port), htmlspecialchars($port).($port === $swmNetOddName ? ' '._('(not a physical port)') : ''))?>
+  <?endforeach;?>
+  </select> <span style="opacity:.6">_(the interface whose traffic is watched)_</span>
+  <?if ($swmNetSlaveOf):?>
+  <span class="swm-live"><span class="swm-check-bad">_(This is one port of)_ <?=htmlspecialchars($swmNetSlaveOf)?></span> -
+  _(with bonding, traffic only appears on whichever port the cable is in. Watch)_ <b><?=htmlspecialchars($swmNetSlaveOf)?></b>
+  _(instead, so it keeps working whichever port is active - and so wake-on-LAN is set on both)_.</span>
+  <?endif;?>
+  </span></span>
+
+:swm_network_plug:
+> _(Sleep is blocked while network traffic on the chosen interface is above the threshold. The live readout shows current traffic so you can pick a sensible level - streaming a film is roughly 500-5000 KB/s, background chatter is usually under 10. Choose Custom to type an exact number)_.
+:end
+
+_(Stay awake while these hosts respond)_:
+: <span class="swm-relaybox" id="swm-hosts"><input type="hidden" name="pingHosts" value="<?=htmlspecialchars($cfg['pingHosts'])?>"><span class="swm-relay-rows"></span><span class="swm-inline"><a href="#" class="swm-relay-add">&#65291; _(add host)_</a> <input type="button" value="_(scan network)_" onclick="SwmSettings.scanHosts(this)"></span></span>
+
+:swm_hosts_plug:
+> _(While any of these hosts answers a ping, the server stays awake - e.g. keep the NAS up while your desktop PC is on. Use "scan network" to pick devices that are on right now, or add an address by hand)_.
+>
+> _(Scanning fills in the IP address. If that device gets its address from DHCP, give it a fixed reservation on your router so the address doesn't change later - otherwise this quietly stops watching the device you meant)_.
+>
+> _(A hostname works here too, e.g. "desktop.local", and follows the device if its address changes. That only helps if your router or the device itself publishes a name, which many don't - the scan shows "unknown" for those)_.
+:end
+
+_(Stay awake while users are connected)_:
+: <span class="swm-g" data-g="_(People and programs)_"></span><span><label><input type="checkbox" name="checkSSH" value="yes" <?=$cfg['checkSSH']=='yes'?'checked':''?>> _(SSH / telnet)_</label>
+  <label><input type="checkbox" name="checkTTY" value="yes" <?=$cfg['checkTTY']=='yes'?'checked':''?>> _(Local console)_</label>
+  <label><input type="checkbox" name="checkSMB" value="yes" <?=$cfg['checkSMB']=='yes'?'checked':''?>> _(Open SMB files)_</label></span>
+
+:swm_sessions_plug:
+> _(Block sleep while anyone is logged in over SSH/telnet, logged in at the local console, or has files open on a network share (SMB) - e.g. someone watching a film from the server)_.
+:end
+
+_(Stay awake while these processes run)_:
+: <span class="swm-inline"><input type="text" name="processList" value="<?=htmlspecialchars($cfg['processList'])?>" placeholder="rclone,HandBrakeCLI" class="wide"> <input type="button" value="_(browse running)_" onclick="SwmSettings.browseProcs(this)"> <input type="button" value="_(test now)_" onclick="SwmSettings.testProcs()"></span><span class="swm-live" id="swm-proclive"></span>
+
+:swm_procs_plug:
+> _(Names of programs that should keep the server awake while they run, comma separated - sleep is blocked whenever any of them is running. Use "browse running" to pick from programs running right now (start your backup or encode first, then browse), or type a name yourself. This also catches programs inside Docker containers (an encode running in a Handbrake/Tdarr container, say) and scripts started from User Scripts. "Test now" shows what each entry currently matches)_.
+:end
+
+_(Stay awake while media is streaming)_:
+: <span id="swm-media">
+  <label class="swm-wolopt"><input type="checkbox" name="plexEnable" value="yes" <?=$cfg['plexEnable']=='yes'?'checked':''?>> _(Plex)_</label>
+  <span class="swm-media-cfg swm-inline" data-srv="plex" style="<?=$cfg['plexEnable']=='yes'?'':'display:none'?>">_(server URL)_ <input type="text" name="plexUrl" value="<?=htmlspecialchars($cfg['plexUrl'])?>" placeholder="http://localhost:32400" style="width:200px"> _(token)_ <input type="password" name="plexToken" value="<?=htmlspecialchars($cfg['plexToken'])?>" style="width:150px" autocomplete="new-password"> <input type="button" value="_(test)_" onclick="SwmSettings.mediaTest('plex',this)"> <span class="swm-media-res"></span></span>
+  <label class="swm-wolopt"><input type="checkbox" name="embyEnable" value="yes" <?=$cfg['embyEnable']=='yes'?'checked':''?>> _(Emby)_</label>
+  <span class="swm-media-cfg swm-inline" data-srv="emby" style="<?=$cfg['embyEnable']=='yes'?'':'display:none'?>">_(server URL)_ <input type="text" name="embyUrl" value="<?=htmlspecialchars($cfg['embyUrl'])?>" placeholder="http://localhost:8096" style="width:200px"> _(API key)_ <input type="password" name="embyKey" value="<?=htmlspecialchars($cfg['embyKey'])?>" style="width:150px" autocomplete="new-password"> <input type="button" value="_(test)_" onclick="SwmSettings.mediaTest('emby',this)"> <span class="swm-media-res"></span></span>
+  <label class="swm-wolopt"><input type="checkbox" name="jellyfinEnable" value="yes" <?=$cfg['jellyfinEnable']=='yes'?'checked':''?>> _(Jellyfin)_</label>
+  <span class="swm-media-cfg swm-inline" data-srv="jellyfin" style="<?=$cfg['jellyfinEnable']=='yes'?'':'display:none'?>">_(server URL)_ <input type="text" name="jellyfinUrl" value="<?=htmlspecialchars($cfg['jellyfinUrl'])?>" placeholder="http://localhost:8096" style="width:200px"> _(API key)_ <input type="password" name="jellyfinKey" value="<?=htmlspecialchars($cfg['jellyfinKey'])?>" style="width:150px" autocomplete="new-password"> <input type="button" value="_(test)_" onclick="SwmSettings.mediaTest('jellyfin',this)"> <span class="swm-media-res"></span></span>
+  </span>
+
+:swm_media_plug:
+> _(Blocks sleep while a Plex, Emby or Jellyfin server has something actively playing (an idle but connected app doesn't count). Enter the server's URL and an access token/API key. Plex: the X-Plex-Token (see Plex support: "Finding an authentication token"). Emby/Jellyfin: create an API key under Dashboard - API Keys. Use "test" to confirm the connection and see the current stream count. This is the right way to keep the server awake while someone is watching - don't add a media server to the process list, because its main program runs all the time)_.
+:end
+
+<div class="swm-section" data-sect="vms" data-open="0" data-hint="_(pause, shut down or block sleep, per VM)_">_(Virtual machines)_</div>
+
+_(VM handling)_:
+: <select name="vmMode">
+  <?=mk_option($cfg['vmMode'], "policy", _("Per-VM policy (below)"))?>
+  <?=mk_option($cfg['vmMode'], "block", _("Block sleep while any VM runs"))?>
+  <?=mk_option($cfg['vmMode'], "ignore", _("Ignore VMs"))?>
+  </select>
+
+:swm_vms_plug:
+> _(What to do about running virtual machines. Per-VM policy lets you choose for each VM: pause it over sleep and resume after (with a clock resync), shut it down and restart it, block sleep entirely while it runs, or ignore it. VMs with passthrough hardware default to blocking sleep, because passed-through devices don't survive host sleep)_.
+:end
+
+<?=($vmRows && $cfg['vmMode'] === 'policy') ? '<dl class="swm-vmtable">'.$vmRows.'</dl>' : ''?>
+
+<div class="swm-section" data-sect="pre" data-open="0" data-hint="_(NVIDIA GPU handling, wake-on-LAN, your own scripts)_">_(Actions before sleep)_</div>
+
+_(NVIDIA GPU sleep fix)_:
+: <span class="swm-g" data-g="_(Graphics)_"></span><span><span class="swm-inline"><select name="gpuFix" style="width:auto">
+  <?=mk_option($cfg['gpuFix'], "no", _("Off"))?>
+  <?=mk_option($cfg['gpuFix'], "yes", _("On"))?>
+  </select></span>
+  <span class="swm-inline" style="display:flex;margin-top:4px">_(if driver unload fails)_: <select name="gpuFailMode" style="width:auto">
+  <?=mk_option($cfg['gpuFailMode'], "cancel", _("Cancel sleep"))?>
+  <?=mk_option($cfg['gpuFailMode'], "continue", _("Sleep anyway"))?>
+  </select></span>
+  <?=$swmGpuNote?></span>
+
+:swm_gpu_plug:
+> _(An NVIDIA card usually doesn't survive suspend with its driver still loaded. The machine wakes up, but the GPU comes back wedged: nvidia-smi hangs, CUDA is gone, and every container that was using the card can no longer see it until you reboot. So before sleeping this stops the containers using the card, unloads the driver, and after waking loads it again and restarts exactly those containers)_.
+>
+> _(This is for cards the server itself uses - containers, transcoding. A card passed through to a VM is a different story: the VM keeps hold of it, so it's the VM that has to be dealt with, under)_ <b>_(VM handling)_</b> _(- VMs with passthrough default to blocking sleep)_.
+>
+> _(Using one card for both, containers normally and a VM sometimes, works too, and the order is already right: VMs are dealt with first, so a VM set to shut down hands the card back before the driver is unloaded, and after waking the driver returns before VMs restart)_.
+:end
+
+_(Wake other devices when sleeping)_:
+: <span class="swm-g" data-g="_(Other devices)_"></span><span class="swm-relaybox" id="swm-relay-wolRelaySleep"><input type="hidden" name="wolRelaySleep" value="<?=htmlspecialchars($cfg['wolRelaySleep'])?>"><span class="swm-relay-rows"></span><span class="swm-inline"><a href="#" class="swm-relay-add">&#65291; _(add device)_</a> <input type="button" value="_(scan network)_" onclick="SwmSettings.scanNet('wolRelaySleep', this)"></span></span>
+
+:swm_relaysleep_plug:
+> _(Devices to send a wake-on-LAN magic packet to as this server goes to sleep - e.g. hand over to another machine. Each entry is MAC=name, comma separated: the name after the equals sign is just your own note of what the device is. "Scan network" lists devices this server has recently seen so you can pick one instead of typing the MAC - a device that's off won't be listed, so enter those by hand (the MAC is usually shown in your router))_.
+:end
+
+_(Run these user scripts before sleep)_:
+: <span class="swm-g" data-g="_(Your own scripts)_"></span><span id="swm-preus">
+  <input type="hidden" name="preUserScripts" value="<?=htmlspecialchars($cfg['preUserScripts'])?>">
+  <?if ($usInstalled):?>
+  <span class="swm-us-summary" id="swm-preus-summary"><span style="opacity:.6">_(loading)_...</span></span>
+  <span class="swm-inline"><input type="button" value="_(choose scripts)_" onclick="SwmSettings.browseUserScripts('pre', this)"></span>
+  <?else:?>
+  <span class="swm-live"><span class="swm-check-bad">_(The User Scripts plugin isn't installed)_</span> - _(install it from Community Apps to use this)_</span>
+  <input type="button" value="_(choose scripts)_" disabled>
+  <?endif;?>
+  </span>
+
+:swm_userscripts_plug:
+> _(These are scripts from the User Scripts plugin. They run in the order shown above, one after another, before anything else here happens - the custom script and WOL options below run afterwards. A failing one obeys the "If the script fails" setting below: cancel sleep, or carry on regardless. The server won't sleep until they finish - but it keeps watching while they run, so if you start using the server while a script is still going, the sleep is abandoned just like any other activity would abandon it)_.
+:end
+
+_(Tell me if a script runs longer than)_:
+: <span class="swm-inline"><input type="number" name="userScriptWarnMinutes" min="0" max="720" value="<?=$cfg['userScriptWarnMinutes']?>" class="narrow"> _(minutes)_ <span style="opacity:.6">_(0 disables this)_</span></span>
+
+_(Give up on scripts after)_:
+: <span class="swm-inline"><input type="number" name="userScriptCeiling" min="0" max="720" value="<?=$cfg['userScriptCeiling']?>" class="narrow"> _(minutes, 0 means wait indefinitely)_</span>
+
+_(Custom script before sleep)_:
+: <textarea name="preScript" rows="3" cols="80" wrap="off" placeholder="_(commands run before sleep)_"><?=htmlspecialchars(urldecode($cfg['preScript']))?></textarea>
+
+_(If the script fails)_:
+: <span class="swm-inline"><select name="preFailMode" style="width:auto">
+  <?=mk_option($cfg['preFailMode'], "cancel", _("Cancel sleep"))?>
+  <?=mk_option($cfg['preFailMode'], "continue", _("Sleep anyway"))?>
+  </select> _(timeout)_ <input type="number" name="preTimeout" min="5" max="900" value="<?=$cfg['preTimeout']?>" class="narrow"> _(seconds)_</span>
+
+:swm_prescript_plug:
+> _(Your own commands, run just before the server sleeps. If they exit with an error (or overrun the timeout), the default is to cancel the sleep - so a failed preparation step can never be slept through silently)_.
+:end
+
+<div class="swm-section" data-sect="post" data-open="0" data-hint="_(restart containers, health check, your own scripts)_">_(Actions after wake)_</div>
+
+_(Network)_:
+: <span class="swm-g" data-g="_(Network)_"></span><span><label><input type="checkbox" name="autoneg" value="yes" <?=$cfg['autoneg']=='yes'?'checked':''?>> _(restart auto-negotiation)_</label>
+  <label><input type="checkbox" name="dhcpRenew" value="yes" <?=$cfg['dhcpRenew']=='yes'?'checked':''?>> _(renew DHCP)_</label></span>
+
+:swm_afternet_plug:
+> _(Some network cards come back at the wrong speed after sleep - restarting auto-negotiation fixes that at any link speed (1G/2.5G/10G). DHCP renewal is only for servers without a static IP that lose their lease over sleep)_.
+:end
+
+_(Wake other devices after waking)_:
+: <span class="swm-relaybox" id="swm-relay-wolRelayWake"><input type="hidden" name="wolRelayWake" value="<?=htmlspecialchars($cfg['wolRelayWake'])?>"><span class="swm-relay-rows"></span><span class="swm-inline"><a href="#" class="swm-relay-add">&#65291; _(add device)_</a> <input type="button" value="_(scan network)_" onclick="SwmSettings.scanNet('wolRelayWake', this)"></span></span>
+
+:swm_relaywake_plug:
+> _(Devices to send a magic packet to after this server wakes - e.g. wake the backup target alongside it. Same MAC=name format as above; use "scan network" to pick from recently-seen devices)_.
+:end
+
+_(Restart these containers after waking)_:
+: <span class="swm-g" data-g="_(Containers)_"></span><span class="swm-inline"><input type="text" name="restartContainers" value="<?=htmlspecialchars($cfg['restartContainers'])?>" class="wide" placeholder="plex,nextcloud"> <input type="button" value="_(browse containers)_" onclick="SwmSettings.browseContainers(this)"></span>
+
+:swm_restart_plug:
+> _(Some containers never recover from a suspend - database engines, VPN clients and anything holding long-lived connections are the usual ones. Any listed here are restarted after the server wakes)_.
+:end
+
+_(Check the server came back properly)_:
+: <label><input type="checkbox" name="healthCheck" value="yes" <?=$cfg['healthCheck']=='yes'?'checked':''?>> _(warn me if the network or those containers did not come back)_</label>
+
+_(Run these user scripts after waking)_:
+: <span class="swm-g" data-g="_(Your own scripts)_"></span><span id="swm-postus">
+  <input type="hidden" name="postUserScripts" value="<?=htmlspecialchars($cfg['postUserScripts'])?>">
+  <?if ($usInstalled):?>
+  <span class="swm-us-summary" id="swm-postus-summary"><span style="opacity:.6">_(loading)_...</span></span>
+  <span class="swm-inline"><input type="button" value="_(choose scripts)_" onclick="SwmSettings.browseUserScripts('post', this)"></span>
+  <?else:?>
+  <span class="swm-live"><span class="swm-check-bad">_(The User Scripts plugin isn't installed)_</span> - _(install it from Community Apps to use this)_</span>
+  <input type="button" value="_(choose scripts)_" disabled>
+  <?endif;?>
+  </span>
+
+_(Custom script after wake)_:
+: <textarea name="postScript" rows="3" cols="80" wrap="off" placeholder="_(commands run after wake-up)_"><?=htmlspecialchars(urldecode($cfg['postScript']))?></textarea>
+
+:swm_postscript_plug:
+> _(Your own commands, run after the server wakes up - e.g. remount remote shares or restart a service)_.
+:end
+
+_(Hold-off after wake)_:
+: <span class="swm-g" data-g="_(When it comes back)_"></span><span class="swm-inline"><input type="number" name="holdoff" min="0" max="720" value="<?=$cfg['holdoff']?>" class="narrow"> _(minutes)_</span>
+
+:swm_holdoff_plug:
+> _(After any wake-up, automatic sleep waits at least this long - so a server you just woke doesn't fall straight back asleep before you can use it)_.
+:end
+
+<div class="swm-section" data-sect="energy" data-open="0" data-hint="_(what this is saving you, in your own currency)_">_(Energy and cost)_</div>
+
+_(Server power draw)_:
+: <span class="swm-inline"><input type="text" name="powerIdleW" value="<?=htmlspecialchars($cfg['powerIdleW'])?>" class="narrow" placeholder="120"> _(watts when awake and idle)_</span>
+<span class="swm-inline" style="display:flex;margin-top:4px"><input type="text" name="powerSleepW" value="<?=htmlspecialchars($cfg['powerSleepW'])?>" class="narrow" placeholder="5"> _(watts while asleep)_</span>
+
+:swm_power_plug:
+> _(Used only to estimate what sleeping saves. Take the idle figure from a plug-in power meter if you've one, or your server's own reporting. A suspended machine isn't at zero - most draw about 3 to 8 watts to keep memory alive and the network card listening, so the default of 5 is a fair starting point)_.
+:end
+
+_(Electricity price)_:
+: <span class="swm-inline"><input type="text" name="powerRate" value="<?=htmlspecialchars($cfg['powerRate'])?>" class="narrow" placeholder="0.25"> _(per kWh, in)_ <select name="powerCurrency" style="width:auto">
+  <?foreach ($swmCurList as $code => $info):?>
+  <option value="<?=$code?>"<?=$swmCurCode === $code ? ' selected' : ''?>><?=$code === 'custom' ? _($info[1]) : htmlspecialchars($code.' ('.$info[0].')')?></option>
+  <?endforeach;?>
+  </select> <input type="text" name="powerCurrencySymbol" value="<?=htmlspecialchars($cfg['powerCurrencySymbol'])?>" class="narrow" style="<?=$swmCurCode === 'custom' ? '' : 'display:none'?>" placeholder="_(symbol)_" maxlength="4"></span>
+
+:swm_rate_plug:
+> _(The unit price from your electricity bill. The currency was guessed from this server's timezone - change it if that's wrong, or pick Other to type any symbol. Savings are stored as energy, so correcting the price later re-values the whole total rather than rewriting it)_.
+:end
+
+<div class="swm-section" data-sect="adv" data-open="0" data-hint="_(wake-on-LAN, notifications, how disk activity is detected, debug logging)_">_(Advanced)_</div>
+
+_(Wake-on-LAN)_:
+: <span class="swm-g" data-g="_(Wake-on-LAN)_"></span><span id="swm-wolopts">
+  <?foreach (str_split($wolSupported) as $letter):?>
+  <?if (isset($wolMeanings[$letter])):?>
+  <label class="swm-wolopt"><input type="checkbox" data-wol="<?=$letter?>" <?=strpos($cfg['wolOptions'], $letter) !== false ? 'checked' : ''?>> <b><?=$letter?></b> - <?=_($wolMeanings[$letter])?></label>
+  <?endif;?>
+  <?endforeach;?>
+  <?if ($cfg['wolOptions'] === ''):?>
+  <span class="swm-live"><span class="swm-check-bad">_(No wake-on-LAN option is set)_</span> - _(without magic packet (g) you won't be able to wake this server over the network)_.</span>
+  <?endif;?>
+  </span>
+
+:swm_wol_plug:
+> _(How the network cards may be woken. Magic packet (g) is what wake-on-LAN apps and this plugin's own "wake other devices" feature send, and it is what almost everybody wants. It is applied to every network port, including one cabled only for waking, when the service starts and again before each sleep, because it is a driver setting rather than stored configuration and some drivers clear it. Leave all of them unticked to keep whatever the cards are already set to. Check this server on the Status tab tells you which port's address to send the packet to)_.
+:end
+
+_(Ollama assistant (experimental))_:
+: <span class="swm-g" data-g="_(Local AI)_"></span><span class="swm-inline">
+  <input type="text" name="ollamaUrl" value="<?=htmlspecialchars($cfg['ollamaUrl'] ?? '')?>" placeholder="http://127.0.0.1:11434" style="width:230px">
+  <select name="ollamaModel" id="swm-ollama-model" style="width:auto">
+  <?if (($cfg['ollamaModel'] ?? '') !== ''):?><?=mk_option(htmlspecialchars($cfg['ollamaModel'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), htmlspecialchars($cfg['ollamaModel'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), htmlspecialchars($cfg['ollamaModel'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'))?><?endif;?>
+  </select>
+  <input type="button" value="_(Test)_" onclick="SwmSettings.ollamaTest()">
+  <span id="swm-ollama-res"></span></span>
+
+:swm_ollama_plug:
+> _(Points the Assistant tab at an Ollama server on your network, so a local AI can help you read this plugin's diagnostics. Everything stays on your own hardware - nothing is sent to any cloud service. The assistant can only advise; it has no way to change a setting. Test fetches the model list from the server; pick the model to chat with. Experimental)_.
+:end
+
+_(Notifications)_:
+: <span class="swm-g" data-g="_(Notifications)_"></span><select name="notify">
+  <?=mk_option($cfg['notify'], "wake", _("On wake"))?>
+  <?=mk_option($cfg['notify'], "both", _("On sleep and wake"))?>
+  <?=mk_option($cfg['notify'], "off", _("Off"))?>
+  </select>
+
+:swm_notify_plug:
+> _(Unraid notifications about sleep and wake events, including why the server woke (scheduled alarm, wake-on-LAN, or other))_.
+:end
+
+_(How disk activity is detected)_:
+: <span class="swm-g" data-g="_(Troubleshooting)_"></span><select name="monitorMode">
+  <?=mk_option($cfg['monitorMode'], "counters", _("Read/write activity (recommended)"))?>
+  <?=mk_option($cfg['monitorMode'], "both", _("Read/write activity and spin state"))?>
+  <?=mk_option($cfg['monitorMode'], "status", _("Spin state only"))?>
+  </select>
+
+:swm_monitor_plug:
+> _(Read/write activity is the reliable measure: a disk counts as idle when nothing has read from or written to it for the whole idle period. Adding spin state is stricter - the disk must also have parked, which happens after Unraid's own spin-down delay - but it's ignored automatically for disks that never spin down or that have no spin state to report (SSDs and NVMe), so it can never stop the server sleeping altogether)_.
+:end
+
+
+_(Debug)_:
+: <select name="debug">
+  <?=mk_option($cfg['debug'], "0", _("Off"))?>
+  <?=mk_option($cfg['debug'], "1", _("Syslog and flash"))?>
+  <?=mk_option($cfg['debug'], "2", _("Syslog"))?>
+  <?=mk_option($cfg['debug'], "3", _("Flash"))?>
+  <?=mk_option($cfg['debug'], "4", _("Console"))?>
+  </select>
+
+:swm_debug_plug:
+> _(Extra logging for troubleshooting only. Flash writes to /boot/logs/sleepwake.log)_.
+:end
+
+<div class="swm-section-end"></div>
+
+<input type="submit" name="#default" value="_(Default)_"><input type="button" value="_(Settings summary)_" onclick="SwmSummary.open()">
+: <input type="submit" name="#apply" value="_(Apply)_"><input type="button" value="_(Done)_" onclick="done()">
+
+</form>
+
+<script>
+var SwmSettings = {
+  touchedSections: <?=json_encode($swmTouched)?>,
+  floor: <?=$swmFloor ? json_encode($swmFloor) : 'null'?>,
+  status: '/plugins/<?=$swm?>/include/status.php',
+  ctl: '/plugins/<?=$swm?>/include/control.php',
+  csrf: '<?=htmlspecialchars($swmCsrf)?>',
+  lastBytes: null, lastTs: null, netHist: [], lastAvg: null,
+  esc: function(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function(ch) {
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]; }); },
+  importLegacy: function() {
+    SwmSettings.ctlPost({action:'import_legacy'}, function(r) {
+      if (!r.ok) { SwmSettings.laterSwal(function(){ swal("_(Import failed)_", SwmSettings.esc(r.error || '_(unknown error)_'), "error"); }); return; }
+      var html = '<div style="text-align:left">';
+      html += '<p>_(These settings were brought over from Dynamix S3 Sleep)_:</p><ul style="margin:6px 0 0 18px">';
+      (r.summary || []).forEach(function(s) { html += '<li>' + SwmSettings.esc(s) + '</li>'; });
+      html += '</ul>';
+      if (r.warnings && r.warnings.length) {
+        html += '<p style="color:#e8a33d;margin-top:10px">_(Notes)_:</p><ul style="margin:6px 0 0 18px;color:#e8a33d">';
+        r.warnings.forEach(function(w) { html += '<li>' + SwmSettings.esc(w.replace(/^WARN:\s*/, '')) + '</li>'; });
+        html += '</ul>';
+      }
+      html += '<p style="margin-top:10px">_(Remove the old plugin now to finish, or do it later from the banner)_.</p></div>';
+      SwmSettings.laterSwal(function() {
+        swal({title: "_(Old settings imported)_", text: html, html: true, type: "success",
+              showCancelButton: true, confirmButtonText: "_(Remove old plugin)_", cancelButtonText: "_(Later)_"},
+          function(remove) { if (remove) SwmLegacy.removeNow(); else location.reload(); });
+      });
+    }, function(xhr) {
+      SwmSettings.laterSwal(function(){ swal("_(Import failed)_", SwmSettings.failText(xhr), "error"); });
+    });
+  },
+  withCsrf: function(cb) {
+    // Ask the server for the current token rather than trusting whatever the
+    // page happened to render with. A page-emitted token can be empty or
+    // stale, and every control POST would then be rejected.
+    if (SwmSettings.csrf) { cb(SwmSettings.csrf); return; }
+    $.getJSON(SwmSettings.status, function(d) { SwmSettings.csrf = (d && d.csrf) || ''; cb(SwmSettings.csrf); })
+      .fail(function() { cb(''); });
+  },
+  statusPost: function(data, done) {
+    // status.php only performs the scan/process actions on POST, which the
+    // platform CSRF gate covers; the plain polling GET stays side-effect free
+    SwmSettings.withCsrf(function(t) {
+      $.post(SwmSettings.status, $.extend({csrf_token: t}, data), done, 'json');
+    });
+  },
+  ctlPost: function(data, done, fail) {
+    SwmSettings.withCsrf(function(t) {
+      $.post(SwmSettings.ctl, $.extend({csrf_token: t}, data), done, 'json').fail(fail || function() {});
+    });
+  },
+  laterSwal: function(fn) {
+    // swal cannot stack: if one is on screen, close it and open the next after
+    // its exit animation, otherwise the page ends up with a stuck overlay.
+    if ($('.sweet-alert').is(':visible')) { swal.close(); setTimeout(fn, 350); } else { fn(); }
+  },
+  failText: function(xhr) {
+    // Surface the server's own JSON error when there is one; otherwise the
+    // HTTP status. A 403 means the page's session token is stale.
+    try { var r = JSON.parse(xhr.responseText); if (r && r.error) return r.error; } catch (e) {}
+    if (xhr.status === 403) return "_(Stale session token - reload the page and try again)_";
+    return "_(Request failed)_ (HTTP " + xhr.status + ")";
+  },
+  removeLegacyNow: function() {
+    // Hand off to Unraid's native plugin-removal window. The delay lets any
+    // swal that triggered this finish closing first (swal cannot stack).
+    setTimeout(function() {
+      openPlugin("plugin remove dynamix.s3.sleep.plg", "_(Remove old S3 Sleep plugin)_", "", "refresh", 1);
+    }, 300);
+  },
+  removeAndEnable: function() {
+    // Save the settings first (so the chosen mode survives), then hand over to
+    // Unraid's plugin-removal window. The AJAX completion callback starts
+    // removal only after the settings request succeeds.
+    var f = document.forms.swm_settings;
+    var data = $(f).serialize() + '&' + encodeURIComponent('#apply') + '=Apply';
+    sessionStorage.setItem('swmEnableAfterRemoval', '1');
+    $.post('/update.php', data)
+      .done(function() { SwmLegacy.removeNow(); })
+      .fail(function() {
+        sessionStorage.removeItem('swmEnableAfterRemoval');
+        SwmSettings.laterSwal(function() {
+          swal("_(Could not save settings)_", "_(Nothing was changed and the old plugin was left installed.)_", "error");
+        });
+      });
+  },
+  removeLegacy: function() {
+    swal({title: "_(Remove old plugin)_?",
+          text: "_(This uninstalls Dynamix S3 Sleep using Unraid's plugin manager. Import its settings first if you want to keep them.)_",
+          type: "warning", showCancelButton: true, confirmButtonText: "_(Remove)_", cancelButtonText: "_(Cancel)_"},
+      function(ok) { if (ok) SwmLegacy.removeNow(); });
+  },
+  touched: function() {
+    // Unraid enables Apply from 'input change' on visible controls only, so a
+    // change written to a hidden field (schedule, days, wake times, device
+    // lists) would otherwise leave Apply greyed out with edits pending.
+    $(document.forms.swm_settings).find('input[name="#apply"]').not('.lock').prop('disabled', false);
+    try { formHasUnsavedChanges = true; } catch (e) {}
+  },
+  suggestNet: function() {
+    // Pick a threshold above this server's own background level, so idle
+    // chatter never blocks sleep while real transfers still do.
+    //
+    // Preference order matters. A measured peak from inside the sleep window is
+    // the only figure that describes what this machine really does when it is
+    // quiet. Doubling whatever happened to be on screen at the instant somebody
+    // clicked is how a server ends up on a limit below its own idle floor: one
+    // glance during a lull suggests 50, the machine peaks at 63 all night, and
+    // the countdown can never finish.
+    var basis = (SwmSettings.floor && SwmSettings.floor.peak) ? SwmSettings.floor.peak
+              : (SwmSettings.lastAvg !== null ? SwmSettings.lastAvg : (SwmSettings.lastKbs || 0));
+    var want = Math.max(25, Math.ceil((basis * 2) / 25) * 25);
+    var sel = $('#swm-netpreset');
+    if (sel.find('option[value="' + want + '"]').length) sel.val(String(want));
+    else { sel.val('custom'); $('input[name=netThresholdKB]').show(); $('#swm-netunit').show(); }
+    $('input[name=netThresholdKB]').val(want);
+    SwmSettings.touched();
+    swal({title: "_(Limit set to)_ " + want + " KB/s", type: "success", timer: 1800, showConfirmButton: false});
+  },
+  curSymbol: function() {
+    var sel = $('select[name=powerCurrency]').val();
+    if (sel === 'custom') return $('input[name=powerCurrencySymbol]').val() || '';
+    var m = /\(([^)]*)\)/.exec($('select[name=powerCurrency] option:selected').text() || '');
+    return m ? m[1] : '';
+  },
+  project: function() {
+    // Live estimate while the schedule is being edited: how much of each day
+    // the server could sleep, and what that is worth. Deliberately framed as
+    // an upper bound - real savings depend on the machine actually being idle.
+    var f = document.forms.swm_settings;
+    var wins = SwmStrip.parseWindows(f.sleepWindows.value);
+    var idleMin = parseFloat($('input[name=idleMinutes]').val()) || 0;
+    // A day-restricted window only ever sleeps on the days it applies to, so
+    // the weekly total (not a single per-day figure times the day count) is
+    // what the money/energy figures below must be built from.
+    var proj = SwmStrip.weeklySleepMinutes(wins, idleMin, f.sleepDays.value);
+    if (!proj.days || !proj.weekly) { $('#swm-projection').html('&#9200; _(No sleep is possible with this schedule)_'); return; }
+    var hPerWeek = proj.weekly / 60;
+    var avgPerDay = proj.weekly / proj.days;
+    var txt = '&#9200; _(Up to)_ <b>' + Math.floor(avgPerDay / 60) + 'h ' + Math.round(avgPerDay % 60) + 'm</b> _(asleep on an average allowed day)_';
+    var idleW = parseFloat($('input[name=powerIdleW]').val()) || 0;
+    var sleepW = parseFloat($('input[name=powerSleepW]').val()) || 0;
+    var delta = idleW - sleepW;
+    if (delta > 0) {
+      var kwhMonth = (delta / 1000) * hPerWeek * 4.348;
+      var kwhYear  = (delta / 1000) * hPerWeek * 52.18;
+      txt += ' &middot; ~<b>' + kwhMonth.toFixed(1) + ' kWh</b> _(a month)_';
+      var rate = parseFloat($('input[name=powerRate]').val()) || 0;
+      if (rate > 0) {
+        var sym = SwmSettings.curSymbol();
+        txt += ' (~' + sym + (kwhMonth * rate).toFixed(2) + ' _(a month)_, ~' + sym + (kwhYear * rate).toFixed(2) + ' _(a year)_)';
+      }
+    } else {
+      txt += ' &middot; <span style="opacity:.7">_(enter your power draw below to see the saving)_</span>';
+    }
+    $('#swm-projection').html(txt);
+  },
+  scheduleWarnings: function() {
+    // The honest small print for a schedule with a shutdown window in it.
+    var f = document.forms.swm_settings;
+    var wins = SwmStrip.parseWindows(f.sleepWindows.value);
+    var codes = SwmStrip.warnings(wins, {
+      defaultAction: $('#swm-service').val() === '2' ? 'shutdown' : 'sleep',
+      maxSleepHours: parseInt($('input[name=maxSleepHours]').val(), 10) || 0,
+      tasksTicked: (f.wakeForTasks.value || '') !== ''
+    });
+    var words = {
+      gap: "_(A shutdown window starts where no other window ends. The server is woken for it, but the countdown only runs while a window is open, so it shuts down one idle-time after the window opens. Make the windows meet to shut down on time.)_",
+      tasks: "_(You have ticked jobs to wake for. From a full power-off the server only wakes for them if the BIOS supports wake-on-RTC, and never while a smart plug has cut the mains.)_",
+      safety: "_(Safety wake after is on. It sets an alarm after shutdown too. Set it to 0 to turn off this alarm; other wake alarms still apply. Waking from shutdown depends on your motherboard.)_"
+    };
+    $('#swm-schedwarn').html(codes.map(function(c) { return '&#9888; ' + words[c]; }).join('<br>'));
+  },
+  ollamaTest: function() {
+    var f = document.swm_settings;
+    var res = $('#swm-ollama-res');
+    res.html('<span style="opacity:.6">_(asking)_...</span>');
+    $.post('/plugins/sleep.wake.manager/include/ollama.php',
+           {action: 'tags', url: f.ollamaUrl.value, csrf_token: SwmLegacy.csrf}, function(r) {
+      if (!r.ok) { res.html('<span class="swm-check-bad">' + SwmSettings.esc(r.error || '_(no reply)_') + '</span>'); return; }
+      var sel = $('#swm-ollama-model'), cur = f.ollamaModel.value;
+      sel.empty();
+      (r.models || []).forEach(function(m) {
+        sel.append($('<option>').val(m).text(m).prop('selected', m === cur));
+      });
+      res.html('<span class="swm-check-ok">&#10003; ' + (r.models || []).length + ' _(models)_</span>');
+      SwmSettings.touched();
+    }, 'json').fail(function() { res.html('<span class="swm-check-bad">_(no reply)_</span>'); });
+  },
+
+  /* Rows that only exist because of another row's answer. Kept in one place and
+   * re-run after a section expands, because expanding shows every row it holds
+   * and would otherwise reveal a row whose owning answer was never given. */
+  reveals: function() {
+    $('#swm-arrayexclude').closest('dl').toggle($('#swm-checkarray').val() === 'some');
+  },
+  groups: function() {
+    // Ten rows in one column reads as a list to get through. A light rule and a
+    // name every few rows turns each section into two or three small clusters,
+    // which is how somebody actually thinks about them: disks, network, people.
+    //
+    // The marker is a span inside the value cell rather than a heading element
+    // between rows, because a block tag at column 0 terminates the definition
+    // list and every row below it then nests one deeper and sits misaligned.
+    $('.swm-g').each(function() {
+      var m = $(this), dd = m.closest('dd'), dt = dd.prev('dt');
+      if (!dd.length || !dt.length) return;
+      dt.attr('data-group', m.data('g')).addClass('swm-group');
+      dd.addClass('swm-group');
+      m.remove();
+    });
+    // The group that opens a section sits directly under the header's own
+    // rule, so it keeps its name and drops its border. CSS cannot find it:
+    // a help block ends the definition list, so nearly every row is its own
+    // <dl> and every group is "first" within it.
+    $('.swm-section').each(function() {
+      var first = $(this).nextUntil('.swm-section, .swm-section-end')
+                         .filter('dl').first().find('dt').first();
+      if (first.hasClass('swm-group')) first.add(first.next('dd')).addClass('swm-group-first');
+    });
+  },
+
+  modeChanged: function() {
+    $('#swm-monitor-days').toggle($('#swm-service').val() === '3');
+    if (SwmSettings.strip) SwmSettings.strip.rerender();
+    SwmSettings.scheduleWarnings();
+    SwmSettings.touched();
+  },
+
+  sections: function() {
+    // Collapsed sections keep the settings manageable. Each header names its
+    // contents so capabilities remain discoverable without opening it, and
+    // marks non-default values so users can find their changed settings.
+    $('.swm-section').each(function() {
+      var h = $(this), key = h.data('sect');
+      if (!key) return;
+      var body = h.nextUntil('.swm-section, .swm-section-end');
+      var saved = null;
+      try { saved = localStorage.getItem('swm.sect.' + key); } catch (e) {}
+      var open = (saved === null) ? (h.data('open') == 1) : (saved === '1');
+
+      var hint = h.data('hint') || '';
+      var changed = (SwmSettings.touchedSections || {})[key];
+      h.addClass('swm-fold').html(
+        '<span class="swm-fold-arrow">&#9656;</span>' +
+        '<span class="swm-fold-title">' + h.html() + '</span>' +
+        (changed ? '<span class="swm-fold-badge">' + changed + ' _(set)_</span>' : '') +
+        (hint ? '<span class="swm-fold-hint">' + hint + '</span>' : ''));
+
+      // Unraid hides inline help with `.inline_help { display: none }` and the
+      // Help button in the top bar toggles it. Showing every sibling in a
+      // section would set an inline style on those blockquotes and force all of
+      // the help open, overriding a preference that belongs to the whole webGUI.
+      // Expanding therefore clears the inline style and lets the platform
+      // decide; collapsing hides them regardless, so help cannot sit visible
+      // inside a section that is shut.
+      var helps = body.filter('.inline_help'), rows = body.not('.inline_help');
+      var apply = function(o) {
+        h.toggleClass('swm-open', o);
+        rows.toggle(o);
+        if (o) { helps.css('display', ''); SwmSettings.reveals(); } else helps.hide();
+        try { localStorage.setItem('swm.sect.' + key, o ? '1' : '0'); } catch (e) {}
+      };
+      apply(open);
+      h.on('click', function() { apply(!h.hasClass('swm-open')); });
+    });
+  },
+
+  netPoll: function() {
+    $.getJSON(SwmSettings.status, function(d) {
+      if (d.netBytes !== null && SwmSettings.lastBytes !== null && d.now > SwmSettings.lastTs) {
+        var kbs = Math.round((d.netBytes - SwmSettings.lastBytes) / (d.now - SwmSettings.lastTs) / 1024);
+        var lim = parseInt($('input[name=netThresholdKB]').val() || '');
+        SwmSettings.lastKbs = kbs;
+
+        // The daemon judges a three-minute average, so this has to as well.
+        // Otherwise opening this page inflates the very reading somebody came
+        // here to read: the webGUI, its images and this poll all cross the
+        // watched interface, and the panel then reports traffic it caused
+        // itself and announces that sleep is blocked because of it.
+        SwmSettings.netHist.push({t: d.now, b: d.netBytes});
+        while (SwmSettings.netHist.length > 1 && d.now - SwmSettings.netHist[0].t > 180) SwmSettings.netHist.shift();
+        var first = SwmSettings.netHist[0], span = d.now - first.t, avg = null;
+        if (span >= 30 && d.netBytes >= first.b) avg = Math.round((d.netBytes - first.b) / span / 1024);
+        SwmSettings.lastAvg = avg;
+
+        var txt = '&#128200; _(Right now)_: <b>' + kbs + ' KB/s</b> _(on)_ ' + SwmSettings.esc(d.netInterface);
+        if (avg !== null) txt += ' &middot; _(last 3 min)_: <b>' + avg + ' KB/s</b>';
+        // The verdict follows the figure the daemon uses, not the instant one.
+        var judge = (avg !== null) ? avg : kbs;
+        if (!isNaN(lim)) {
+          txt += judge > lim
+            ? ' <span class="swm-check-bad">_(above your limit, so sleep is blocked)_</span>' +
+              ' <a href="#" onclick="SwmSettings.suggestNet();return false">_(use a limit that suits this server)_</a>'
+            : ' <span class="swm-check-ok">_(below your limit)_</span>';
+        }
+        $('#swm-netlive').html(txt);
+      }
+      SwmSettings.lastBytes = d.netBytes; SwmSettings.lastTs = d.now;
+    });
+  },
+  relayList: function(name) {
+    var out = [];
+    ($('#swm-relay-' + name + ' input[type=hidden]').val() || '').split(',').forEach(function(e) {
+      if (!e) return;
+      var i = e.indexOf('=');
+      out.push({ mac: (i < 0 ? e : e.slice(0, i)).toUpperCase(), name: i < 0 ? '' : e.slice(i + 1) });
+    });
+    return out;
+  },
+  relaySync: function(name) {
+    SwmSettings.touched();
+    var l = [];
+    $('#swm-relay-' + name + ' .swm-relay-row').each(function() {
+      var mac = $(this).find('.swm-mac').val().toUpperCase().replace(/[^0-9A-F:]/g, '');
+      $(this).find('.swm-mac').val(mac);
+      var nm = $(this).find('.swm-name').val().replace(/[,="\\]/g, '');
+      if (mac) l.push(mac + (nm ? '=' + nm : ''));
+    });
+    $('#swm-relay-' + name + ' input[type=hidden]').val(l.join(','));
+  },
+  relayAddRow: function(name, mac, label) {
+    var row = document.createElement('span');
+    row.className = 'swm-relay-row';
+    var mk = function(cls, val, ph, maxlen) {
+      var inp = document.createElement('input');
+      inp.type = 'text'; inp.className = cls; inp.value = val || '';
+      inp.placeholder = ph; if (maxlen) inp.maxLength = maxlen;
+      inp.addEventListener('change', function() { SwmSettings.relaySync(name); });
+      return inp;
+    };
+    row.appendChild(mk('swm-mac', mac, 'AA:BB:CC:DD:EE:FF', 17));
+    row.appendChild(mk('swm-name', label, '_(name (your note))_', 24));
+    var del = document.createElement('a');
+    del.href = '#'; del.textContent = '\u2715';
+    del.addEventListener('click', function(ev) { ev.preventDefault(); row.remove(); SwmSettings.relaySync(name); });
+    row.appendChild(del);
+    $('#swm-relay-' + name + ' .swm-relay-rows')[0].appendChild(row);
+  },
+  relayInit: function(name) {
+    SwmSettings.relayList(name).forEach(function(e) { SwmSettings.relayAddRow(name, e.mac, e.name); });
+    $('#swm-relay-' + name + ' .swm-relay-add').on('click', function(ev) {
+      ev.preventDefault(); SwmSettings.relayAddRow(name, '', '');
+    });
+  },
+  hostsList: function() {
+    return ($('#swm-hosts input[type=hidden]').val() || '').split(',').filter(function(x) { return x; });
+  },
+  hostsSync: function() {
+    SwmSettings.touched();
+    var l = [];
+    $('#swm-hosts .swm-relay-row .swm-mac').each(function() {
+      var ip = $(this).val().replace(/[^0-9.]/g, '');
+      $(this).val(ip);
+      if (ip) l.push(ip);
+    });
+    $('#swm-hosts input[type=hidden]').val(l.join(','));
+  },
+  hostsAddRow: function(ip) {
+    var row = document.createElement('span');
+    row.className = 'swm-relay-row';
+    var inp = document.createElement('input');
+    inp.type = 'text'; inp.className = 'swm-mac'; inp.value = ip || '';
+    inp.placeholder = '192.168.1.50';
+    inp.addEventListener('change', SwmSettings.hostsSync);
+    row.appendChild(inp);
+    var del = document.createElement('a');
+    del.href = '#'; del.textContent = '✕';
+    del.addEventListener('click', function(ev) { ev.preventDefault(); row.remove(); SwmSettings.hostsSync(); });
+    row.appendChild(del);
+    $('#swm-hosts .swm-relay-rows')[0].appendChild(row);
+  },
+  hostsInit: function() {
+    SwmSettings.hostsList().forEach(function(ip) { SwmSettings.hostsAddRow(ip); });
+    $('#swm-hosts .swm-relay-add').on('click', function(ev) { ev.preventDefault(); SwmSettings.hostsAddRow(''); });
+  },
+  fillNames: function(list) {
+    // The neighbour table costs nothing - names do, because a device that
+    // answers neither mDNS nor NetBIOS can only be given up on after a
+    // timeout. So the dialog opens on the free data and the names arrive a
+    // moment later, rather than making the user wait on an empty screen.
+    var byIp = {};
+    list.forEach(function(n, i) { byIp[n.ip] = i; });
+    SwmSettings.statusPost({neigh: 'scan', names: 1}, function(d) {
+      (d.neighbors || []).forEach(function(n) {
+        if (byIp[n.ip] === undefined) return;
+        var el = $('.swm-nbname[data-nb="' + byIp[n.ip] + '"]');
+        if (!el.length) return;
+        if (n.name) { el.text(n.name); el.css('opacity', ''); }
+        else { el.text('_(unknown)_'); el.css('opacity', '.5'); }
+      });
+      $('.swm-nbname').filter(function() { return $(this).text() === '\u2026'; })
+        .text('_(unknown)_').css('opacity', '.5');
+    });
+  },
+  scanHosts: function(btn) {
+    var oldVal = btn ? btn.value : '';
+    if (btn) { btn.value = '_(scanning)_...'; btn.disabled = true; }
+    SwmSettings.statusPost({neigh: 'scan'}, function(d) {
+      if (btn) { btn.value = oldVal; btn.disabled = false; }
+      var list = d.neighbors || [];
+      if (!list.length) {
+        swal("_(Scan network)_", "_(No devices answered. Add the IP address by hand instead.)_", "info");
+        return;
+      }
+      var have = {};
+      SwmSettings.hostsList().forEach(function(ip) { have[ip] = true; });
+      var html = '';
+      list.forEach(function(n, i) {
+        html += '<label style="display:block;text-align:left;margin:2px 0"><input type="checkbox" name="swmnb" value="' + i + '"' +
+                (have[n.ip] ? ' checked' : '') + '> ' + SwmSettings.esc(n.ip) + ' &mdash; ' + SwmSettings.esc(n.mac) +
+                ' &mdash; <span class="swm-nbname" data-nb="' + i + '" style="opacity:.5">\u2026</span></label>';
+      });
+      SwmSettings.fillNames(list);
+      swal({title: "_(Devices on the network)_", text: "<div style='max-height:260px;overflow:auto'>" + html + "</div>",
+            html: true, showCancelButton: true, confirmButtonText: "_(Apply selection)_", cancelButtonText: "_(Cancel)_"},
+        function(ok) {
+          if (!ok) return;
+          var wanted = {};
+          $('input[name=swmnb]:checked').each(function() { wanted[list[$(this).val()].ip] = true; });
+          $('#swm-hosts .swm-relay-row').each(function() {
+            var ip = $(this).find('.swm-mac').val();
+            var scanned = list.some(function(n) { return n.ip === ip; });
+            if (scanned && !wanted[ip]) $(this).remove();
+          });
+          var current = {};
+          $('#swm-hosts .swm-relay-row .swm-mac').each(function() { current[$(this).val()] = true; });
+          Object.keys(wanted).forEach(function(ip) {
+            if (!current[ip]) SwmSettings.hostsAddRow(ip);
+          });
+          SwmSettings.hostsSync();
+        });
+    });
+  },
+  scanNet: function(inputName, btn) {
+    var oldVal = btn ? btn.value : '';
+    if (btn) { btn.value = '_(scanning)_...'; btn.disabled = true; }
+    SwmSettings.statusPost({neigh: 'scan'}, function(d) {
+      if (btn) { btn.value = oldVal; btn.disabled = false; }
+      var list = d.neighbors || [];
+      if (!list.length) {
+        swal("_(Scan network)_", "_(No devices answered. Anything switched off won't show up here, so enter its MAC address by hand - your router usually lists it.)_", "info");
+        return;
+      }
+      var have = {};
+      SwmSettings.relayList(inputName).forEach(function(e) { have[e.mac] = e.name; });
+      var html = '';
+      list.forEach(function(n, i) {
+        html += '<label style="display:block;text-align:left;margin:2px 0"><input type="checkbox" name="swmnb" value="' + i + '"' +
+                (have[n.mac] !== undefined ? ' checked' : '') + '> ' +
+                SwmSettings.esc(n.mac) + ' &mdash; ' + SwmSettings.esc(n.ip) +
+                ' &mdash; <span class="swm-nbname" data-nb="' + i + '" style="opacity:.5">\u2026</span></label>';
+      });
+      SwmSettings.fillNames(list);
+      swal({title: "_(Devices on the network)_", text: "<div style='max-height:260px;overflow:auto'>" + html + "</div>",
+            html: true, showCancelButton: true, confirmButtonText: "_(Apply selection)_", cancelButtonText: "_(Cancel)_"},
+        function(ok) {
+          if (!ok) return;
+          var wanted = {};
+          $('input[name=swmnb]:checked').each(function() { wanted[list[$(this).val()].mac] = list[$(this).val()].ip; });
+          // remove rows for scanned devices that were unticked
+          $('#swm-relay-' + inputName + ' .swm-relay-row').each(function() {
+            var mac = $(this).find('.swm-mac').val().toUpperCase();
+            var scanned = list.some(function(n) { return n.mac === mac; });
+            if (scanned && wanted[mac] === undefined) $(this).remove();
+          });
+          // add rows for newly ticked devices
+      var current = {};
+          $('#swm-relay-' + inputName + ' .swm-relay-row .swm-mac').each(function() { current[$(this).val().toUpperCase()] = true; });
+          Object.keys(wanted).forEach(function(mac) {
+            if (!current[mac]) SwmSettings.relayAddRow(inputName, mac, wanted[mac].replace(/[,="\\]/g, ''));
+          });
+          SwmSettings.relaySync(inputName);
+        });
+    });
+  },
+  mediaTest: function(type, btn) {
+    var box = $(btn).closest('.swm-media-cfg');
+    var res = box.find('.swm-media-res');
+    res.text('_(testing)_...');
+    SwmSettings.ctlPost({action:'media_test', type:type,
+        url: box.find('input[type=text]').val(), token: box.find('input[type=password]').val()},
+      function(r) {
+        if (r.ok) res.html('<span class="swm-check-ok">&#10003; _(connected)_ &mdash; ' + r.count + ' _(active now)_</span>');
+        else res.html('<span class="swm-check-bad">&#10007; ' + SwmSettings.esc(r.error || '_(failed)_') + '</span>');
+      }, function() { res.html('<span class="swm-check-bad">&#10007; _(request failed)_</span>'); });
+  },
+  browseProcs: function(btn) {
+    var oldVal = btn ? btn.value : '';
+    if (btn) { btn.value = '_(loading)_...'; btn.disabled = true; }
+    SwmSettings.statusPost({proclist: 1}, function(d) {
+      if (btn) { btn.value = oldVal; btn.disabled = false; }
+      var list = d.procList || [];
+      if (!list.length) { swal("_(Browse running)_", "_(No candidate processes found.)_", "info"); return; }
+      var inp = $('input[name=processList]');
+      var have = {};
+      inp.val().split(',').forEach(function(p) { p = p.trim(); if (p) have[p] = true; });
+      var rows = list.map(function(p, i) {
+        return '<label class="swm-proc-opt" data-name="' + SwmSettings.esc(p.name).toLowerCase() + '" style="display:block;text-align:left;margin:2px 0">' +
+               '<input type="checkbox" name="swmproc" value="' + i + '"' + (have[p.name] ? ' checked' : '') + '> ' +
+               SwmSettings.esc(p.name) + ' <span style="opacity:.5">&times;' + p.count + '</span></label>';
+      }).join('');
+      var body = '<input id="swmprocfilter" placeholder="_(filter)_..." style="width:90%;margin-bottom:6px" ' +
+                 'onkeyup="var q=this.value.toLowerCase();document.querySelectorAll(\'.swm-proc-opt\').forEach(function(e){e.style.display=e.getAttribute(\'data-name\').indexOf(q)<0?\'none\':\'block\'})">' +
+                 '<div style="max-height:300px;overflow:auto">' + rows + '</div>';
+      swal({title: "_(Running programs)_", text: body, html: true, showCancelButton: true,
+            confirmButtonText: "_(Add selected)_", cancelButtonText: "_(Cancel)_"},
+        function(ok) {
+          if (!ok) return;
+          var sel = [];
+          $('input[name=swmproc]:checked').each(function() { sel.push(list[$(this).val()].name); });
+          var cur = inp.val().split(',').map(function(x) { return x.trim(); }).filter(function(x) { return x; });
+          sel.forEach(function(n) { if (cur.indexOf(n) < 0) cur.push(n); });
+          inp.val(cur.join(','));
+          SwmSettings.touched();
+        });
+    });
+  },
+  browseContainers: function(btn) {
+    var oldVal = btn ? btn.value : '';
+    if (btn) { btn.value = '_(loading)_...'; btn.disabled = true; }
+    SwmSettings.statusPost({containers: 1}, function(d) {
+      if (btn) { btn.value = oldVal; btn.disabled = false; }
+      var list = d.containers || [];
+      if (!list.length) { swal("_(Browse containers)_", "_(No running containers found.)_", "info"); return; }
+      var inp = $('input[name=restartContainers]');
+      var have = {};
+      inp.val().split(',').forEach(function(n) { n = n.trim(); if (n) have[n] = true; });
+      var rows = list.map(function(name, i) {
+        return '<label class="swm-proc-opt" data-name="' + SwmSettings.esc(name).toLowerCase() + '" style="display:block;text-align:left;margin:2px 0">' +
+               '<input type="checkbox" name="swmcontainer" value="' + i + '"' + (have[name] ? ' checked' : '') + '> ' +
+               SwmSettings.esc(name) + '</label>';
+      }).join('');
+      var body = '<input id="swmcontainerfilter" placeholder="_(filter)_..." style="width:90%;margin-bottom:6px" ' +
+                 'onkeyup="var q=this.value.toLowerCase();document.querySelectorAll(\'.swm-proc-opt\').forEach(function(e){e.style.display=e.getAttribute(\'data-name\').indexOf(q)<0?\'none\':\'block\'})">' +
+                 '<div style="max-height:300px;overflow:auto">' + rows + '</div>';
+      swal({title: "_(Running containers)_", text: body, html: true, showCancelButton: true,
+            confirmButtonText: "_(Add selected)_", cancelButtonText: "_(Cancel)_"},
+        function(ok) {
+          if (!ok) return;
+          var sel = [];
+          $('input[name=swmcontainer]:checked').each(function() { sel.push(list[$(this).val()]); });
+          var cur = inp.val().split(',').map(function(x) { return x.trim(); }).filter(function(x) { return x; });
+          sel.forEach(function(n) { if (cur.indexOf(n) < 0) cur.push(n); });
+          inp.val(cur.join(','));
+          SwmSettings.touched();
+        });
+    });
+  },
+  // preUserScripts/postUserScripts store an ordered, comma-separated list of
+  // percent-encoded folder names - the folder is the identity (its "name"
+  // file is just a label the user can rename at will), and percent-encoding
+  // keeps a folder name containing a comma from splitting into two entries.
+  // Encoding here and comparing encoded tokens throughout (rather than
+  // decoding server data to compare) avoids needing a JS decoder that has to
+  // agree byte-for-byte with the daemon's own swm_urldecode.
+  usEncode: function(folder) { return encodeURIComponent(folder); },
+  usDecode: function(token) { try { return decodeURIComponent(token); } catch (e) { return token; } },
+  usNameMap: function() {
+    var m = {};
+    (SwmSettings.usList || []).forEach(function(s) { m[SwmSettings.usEncode(s.folder)] = s.name; });
+    return m;
+  },
+  renderUserScripts: function(slot) {
+    // The read-only summary on the settings row itself - shown before the
+    // picker is ever opened, so it needs the name list fetched separately
+    // (userScriptsInit), not just whatever the picker last saw.
+    var el = $('#swm-' + slot + 'us-summary');
+    if (!el.length) return;   // row not rendered: the User Scripts plugin is absent
+    var f = document.forms.swm_settings;
+    var hidden = slot === 'pre' ? f.preUserScripts : f.postUserScripts;
+    var tokens = (hidden.value || '').split(',').filter(function(t) { return t; });
+    if (!tokens.length) { el.html('<span style="opacity:.6">_(none chosen)_</span>'); return; }
+    var nameOf = SwmSettings.usNameMap();
+    el.html(tokens.map(function(tok, i) {
+      var name = nameOf[tok];
+      var bad = name === undefined;
+      return '<span class="swm-us-row">' + (i + 1) + '. ' + SwmSettings.esc(bad ? SwmSettings.usDecode(tok) : name) +
+             (bad ? ' <span class="swm-check-bad">- _(no longer exists)_</span>' : '') + '</span>';
+    }).join(''));
+  },
+  userScriptsInit: function() {
+    SwmSettings.statusPost({userscripts: 1}, function(d) {
+      SwmSettings.usInstalled = !!d.installed;
+      SwmSettings.usList = d.scripts || [];
+      SwmSettings.renderUserScripts('pre');
+      SwmSettings.renderUserScripts('post');
+    });
+  },
+  // The picker dialog: a checkbox per available script (left) and the
+  // current run order with up/down arrows (right). Both panels are redrawn
+  // in place on every change - ticking, unticking or reordering - rather
+  // than rebuilding the whole swal, so the dialog does not flicker or reset
+  // scroll position while it is being used.
+  usDialogHtml: function() {
+    return '<input id="swmusfilter" placeholder="_(filter)_..." style="width:90%;margin-bottom:6px" ' +
+      'onkeyup="var q=this.value.toLowerCase();document.querySelectorAll(\'.swm-us-opt\').forEach(function(e){e.style.display=e.getAttribute(\'data-name\').indexOf(q)<0?\'none\':\'block\'})">' +
+      '<div style="display:flex;gap:16px;text-align:left">' +
+      '<div style="flex:1;min-width:0"><b>_(Available)_</b><div id="swm-us-avail" style="max-height:280px;overflow:auto;margin-top:4px"></div></div>' +
+      '<div style="flex:1;min-width:0"><b>_(Run order)_</b><div id="swm-us-order" style="max-height:280px;overflow:auto;margin-top:4px"></div></div>' +
+      '</div>';
+  },
+  usRefresh: function() {
+    var chosen = {};
+    SwmSettings.usOrder.forEach(function(t) { chosen[t] = true; });
+    var nameOf = SwmSettings.usNameMap();
+    var availHtml = SwmSettings.usList.map(function(s) {
+      var tok = SwmSettings.usEncode(s.folder);
+      var esc = tok.replace(/'/g, "\\'");
+      return '<label class="swm-us-opt swm-us-row" data-name="' + SwmSettings.esc(s.name).toLowerCase() + '">' +
+             '<input type="checkbox" onchange="SwmSettings.usToggle(\'' + esc + '\')"' + (chosen[tok] ? ' checked' : '') + '> ' +
+             SwmSettings.esc(s.name) + '</label>';
+    }).join('');
+    var n = SwmSettings.usOrder.length;
+    var orderHtml = n ? SwmSettings.usOrder.map(function(tok, i) {
+      var esc = tok.replace(/'/g, "\\'");
+      return '<span class="swm-us-row">' + (i + 1) + '. ' + SwmSettings.esc(nameOf[tok] || SwmSettings.usDecode(tok)) +
+             ' <a href="#" onclick="SwmSettings.usMove(\'' + esc + '\',-1);return false" style="opacity:' + (i === 0 ? '.3' : '1') + '">&#9650;</a>' +
+             ' <a href="#" onclick="SwmSettings.usMove(\'' + esc + '\',1);return false" style="opacity:' + (i === n - 1 ? '.3' : '1') + '">&#9660;</a>' +
+             ' <a href="#" onclick="SwmSettings.usToggle(\'' + esc + '\');return false">&#10007;</a></span>';
+    }).join('') : '<span style="opacity:.6">_(none chosen)_</span>';
+    $('#swm-us-avail').html(availHtml);
+    $('#swm-us-order').html(orderHtml);
+  },
+  usToggle: function(token) {
+    var i = SwmSettings.usOrder.indexOf(token);
+    if (i >= 0) SwmSettings.usOrder.splice(i, 1);
+    else SwmSettings.usOrder.push(token);   // selection order is the default run order
+    SwmSettings.usRefresh();
+  },
+  usMove: function(token, dir) {
+    var i = SwmSettings.usOrder.indexOf(token), j = i + dir;
+    if (i < 0 || j < 0 || j >= SwmSettings.usOrder.length) return;
+    var tmp = SwmSettings.usOrder[i]; SwmSettings.usOrder[i] = SwmSettings.usOrder[j]; SwmSettings.usOrder[j] = tmp;
+    SwmSettings.usRefresh();
+  },
+  browseUserScripts: function(slot, btn) {
+    var oldVal = btn ? btn.value : '';
+    if (btn) { btn.value = '_(loading)_...'; btn.disabled = true; }
+    SwmSettings.statusPost({userscripts: 1}, function(d) {
+      if (btn) { btn.value = oldVal; btn.disabled = false; }
+      SwmSettings.usInstalled = !!d.installed;
+      SwmSettings.usList = d.scripts || [];
+      if (!SwmSettings.usList.length) {
+        swal("_(Choose scripts)_", "_(No User Scripts were found.)_", "info");
+        return;
+      }
+      var f = document.forms.swm_settings;
+      var hidden = slot === 'pre' ? f.preUserScripts : f.postUserScripts;
+      var known = {};
+      SwmSettings.usList.forEach(function(s) { known[SwmSettings.usEncode(s.folder)] = true; });
+      // Selection order is the default order: seed the run order from
+      // whatever is already saved, in its saved order; drop tokens for
+      // scripts that no longer exist rather than offer to reorder them.
+      SwmSettings.usOrder = (hidden.value || '').split(',').filter(function(t) { return t && known[t]; });
+      swal({title: slot === 'pre' ? "_(Choose scripts to run before sleep)_" : "_(Choose scripts to run after waking)_",
+            text: SwmSettings.usDialogHtml(), html: true, showCancelButton: true,
+            confirmButtonText: "_(Save)_", cancelButtonText: "_(Cancel)_"},
+        function(ok) {
+          if (!ok) return;
+          hidden.value = SwmSettings.usOrder.join(',');
+          SwmSettings.touched();
+          SwmSettings.renderUserScripts(slot);
+        });
+      SwmSettings.usRefresh();
+    });
+  },
+  testProcs: function() {
+    var pats = $('input[name=processList]').val();
+    if (!pats) { $('#swm-proclive').text('_(no patterns entered)_'); return; }
+    SwmSettings.statusPost({patterns: pats}, function(d) {
+      var parts = [];
+      $.each(d.procTest || {}, function(p, n) { parts.push('"' + SwmSettings.esc(p) + '" ' + (n ? '&#10003; _(matches)_ ' + n : '_(matches none)_')); });
+      $('#swm-proclive').html(parts.join(' &middot; '));
+    });
+  },
+  tasksInit: function() {
+    var f = document.forms.swm_settings;
+    var sel = (f.wakeForTasks.value || '').split(',').filter(function(x) { return x; });
+    SwmSettings.statusPost({tasks: 1}, function(d) {
+      var list = d.tasks || [];
+      if (!list.length) {
+        $('#swm-tasks').html('<span style="opacity:.6">_(no scheduled tasks found)_</span>');
+        return;
+      }
+      // A task whose next run cannot be computed must never look like a
+      // working alarm: ticking it would silently do nothing (swm_wake_deadline
+      // just skips it), so the box is disabled and left unchecked - including
+      // dropping a stale prior selection - with a visible reason, rather than
+      // showing a bland "unknown" next to an otherwise-normal checkbox.
+      var html = list.map(function(t) {
+        if (!t.next) {
+          return '<label class="swm-wolopt"><input type="checkbox" disabled> ' + SwmSettings.esc(t.label) +
+                 ' <span class="swm-check-bad">&mdash; _(cannot compute the next run for this schedule - it cannot wake the server)_</span></label>';
+        }
+        var when = new Date(t.next * 1000).toLocaleString();
+        return '<label class="swm-wolopt"><input type="checkbox" data-path="' + SwmSettings.esc(t.path) + '"' +
+               (sel.indexOf(t.path) >= 0 ? ' checked' : '') + '> ' + SwmSettings.esc(t.label) +
+               ' <span style="opacity:.6">&mdash; _(next)_ ' + SwmSettings.esc(when) + '</span></label>';
+      }).join('');
+      $('#swm-tasks').html(html);
+      $('#swm-tasks input[type=checkbox]').on('change', function() {
+        var paths = [];
+        $('#swm-tasks input[type=checkbox]:checked').each(function() {
+          var p = $(this).attr('data-path');
+          if (p) paths.push(p);
+        });
+        f.wakeForTasks.value = paths.join(',');
+        SwmSettings.scheduleWarnings();
+        SwmSettings.touched();
+      });
+    });
+  }
+};
+$(function() {
+  var f = document.forms.swm_settings;
+<?if ($legacy):?>
+  // Block Apply while the old plugin is installed: enabling our service then
+  // would give two sleep daemons. Offer to uninstall the old one and enable
+  // ours in a single step.
+  $(f).on('submit', function(ev) {
+    // Default resets the form: never divert it into the uninstall flow
+    if (SwmSettings.submitBtn === '#default') return true;
+    if (f.service.value === '1' || f.service.value === '2') {
+      ev.preventDefault();
+      swal({title: "_(Remove the old plugin first)_",
+            text: "_(Dynamix S3 Sleep is still installed. Uninstall it and enable Sleep & Wake Manager now? Your settings will be saved and the service started once the old plugin is gone.)_",
+            type: "warning", showCancelButton: true,
+            confirmButtonText: "_(Uninstall & enable)_", cancelButtonText: "_(Cancel)_"},
+        function(ok) { if (ok) SwmSettings.removeAndEnable(); });
+      return false;
+    }
+  });
+<?else:?>
+  // Just returned from removing the old plugin via "Uninstall & enable":
+  // start the service now that coexistence is resolved.
+  if (sessionStorage.getItem('swmEnableAfterRemoval')) {
+    sessionStorage.removeItem('swmEnableAfterRemoval');
+    SwmSettings.ctlPost({action:'start_service'}, function(r) {
+      swal("_(Sleep & Wake Manager enabled)_", "_(The old plugin was removed and the service is now running.)_", "success");
+    });
+  }
+<?endif;?>
+  SwmSettings.strip = SwmStrip.init({
+    stripEl: document.getElementById('swm-strip'),
+    winsHidden: f.sleepWindows,
+    winRows: document.getElementById('swm-winrows'),
+    addWinBtn: document.getElementById('swm-addwin'),
+    winText: "_(between)_ ",
+    winInvalidText: "_(Correct or remove this window)_",
+    winAllDaysText: "_(All allowed days)_",
+    winPickDaysText: "_(Chosen days...)_",
+    winDefaultText: "_(Default)_", winSleepText: "_(Sleep)_", winShutdownText: "_(Shut down)_",
+    winIdleText: "_(after)_", winWakeText: "_(wake the server to shut it down)_",
+    defaultAction: function() { return $('#swm-service').val() === '2' ? 'shutdown' : 'sleep'; },
+    globalIdle: function() { return $('input[name=idleMinutes]').val() || '30'; },
+    onConflict: function(bad) { SwmSettings.winConflict = bad; },
+    onInvalid: function(bad) { SwmSettings.winInvalid = bad; },
+    daysContainer: document.getElementById('swm-days'), daysHidden: f.sleepDays,
+    wakeRows: document.getElementById('swm-wakes'), wakeHidden: f.wakeTimes,
+    addBtn: document.getElementById('swm-addwake'), maxWakes: 4,
+    onChange: function() { SwmSettings.project(); SwmSettings.scheduleWarnings(); SwmSettings.touched(); }
+  });
+  // Which submit button fired: Default has to be told apart from Apply so
+  // Default can always get past the guard below and reset a conflicting cfg.
+  $(f).find('input[type=submit]').on('click', function() { SwmSettings.submitBtn = this.name; });
+  // Two windows that disagree about the same minute cannot be saved: the
+  // daemon would open nothing there, which is not what either row promises.
+  // Default is the one way out of a conflicting cfg, so it must always pass.
+  $(f).on('submit', function(ev) {
+    if (SwmSettings.submitBtn === '#default') return;
+    if (SwmSettings.winInvalid) {
+      ev.preventDefault();
+      swal("_(Check your sleep windows)_",
+           "_(Correct or remove the invalid window before applying your settings. Each window needs a start and end time that are different.)_", "error");
+      return false;
+    }
+    if (!SwmSettings.winConflict) return;
+    ev.preventDefault();
+    swal("_(Two sleep windows disagree)_",
+         "_(Two windows cover the same time with different actions. Change one of them so the plugin knows whether to sleep or shut down.)_", "error");
+    return false;
+  });
+  $('input[name=maxSleepHours]').on('input change', SwmSettings.scheduleWarnings);
+  SwmSettings.scheduleWarnings();
+  SwmSettings.relayInit('wolRelaySleep');
+  SwmSettings.relayInit('wolRelayWake');
+  SwmSettings.hostsInit();
+  SwmSettings.tasksInit();
+  SwmSettings.userScriptsInit();
+  SwmSettings.groups();
+  $('#swm-monitor-days').toggle($('#swm-service').val() === '3');
+  SwmSettings.reveals();
+  SwmSettings.sections();
+  SwmSettings.netPoll(); setInterval(SwmSettings.netPoll, 4000);
+  $('select[name=powerCurrency]').on('change', function() {
+    $('input[name=powerCurrencySymbol]').toggle($(this).val() === 'custom');
+    SwmSettings.project();
+  });
+  $('input[name=powerIdleW],input[name=powerSleepW],input[name=powerRate],input[name=idleMinutes]').on('input change', SwmSettings.project);
+  SwmSettings.project();
+  // media: show each server's URL/token row only when its checkbox is ticked
+  $('#swm-media input[type=checkbox]').on('change', function() {
+    var srv = $(this).attr('name').replace('Enable', '');
+    $('#swm-media .swm-media-cfg[data-srv=' + srv + ']').toggle(this.checked);
+  });
+  // network threshold presets <-> custom input
+  var netInput = $('input[name=netThresholdKB]'), netUnit = $('#swm-netunit');
+  $('#swm-netpreset').on('change', function() {
+    if ($(this).val() === 'custom') { netInput.show(); netUnit.show(); netInput.focus(); }
+    else { netInput.hide(); netUnit.hide(); netInput.val($(this).val()); }
+  });
+  // WOL option checkboxes -> hidden wolOptions
+  $('#swm-wolopts input[type=checkbox]').on('change', function() {
+    var letters = '';
+    $('#swm-wolopts input[type=checkbox]:checked').each(function() { letters += $(this).attr('data-wol'); });
+    f.wolOptions.value = letters;
+    SwmSettings.touched();
+  });
+  // unassigned disk checkboxes -> hidden extraDisks
+  $('#swm-extradisks input[type=checkbox]').on('change', function() {
+    var list = [];
+    $('#swm-extradisks input[type=checkbox]:checked').each(function() { list.push($(this).attr('data-dev')); });
+    f.extraDisks.value = list.join(',');
+    SwmSettings.touched();
+  });
+  // array slot checkboxes -> hidden arrayExclude. Ticked means ignored here,
+  // the opposite of the pool and unassigned lists below and above. Those
+  // default to nothing watched, so ticking adds; the array defaults to
+  // everything watched, so ticking removes - and a disk added to the array next
+  // year therefore arrives monitored rather than silently unmonitored.
+  $('#swm-arrayexclude input[type=checkbox]').on('change', function() {
+    var list = [];
+    $('#swm-arrayexclude input[type=checkbox]:checked').each(function() { list.push($(this).attr('data-slot')); });
+    f.arrayExclude.value = list.join(',');
+    SwmSettings.touched();
+  });
+  // pool checkboxes -> hidden checkPoolList
+  $('#swm-pools input[type=checkbox]').on('change', function() {
+    var list = [];
+    $('#swm-pools input[type=checkbox]:checked').each(function() { list.push($(this).attr('data-pool')); });
+    f.checkPoolList.value = list.join(',');
+    SwmSettings.touched();
+  });
+  // per-VM policy table -> hidden vmPolicies
+  $('.swm-vmpol').on('change', function() {
+    var list = [];
+    $('.swm-vmpol').each(function() { list.push($(this).attr('data-vm') + '=' + $(this).val()); });
+    f.vmPolicies.value = list.join(',');
+  });
+  $('.swm-vmpol').first().trigger('change');
+<?if ($legacy):?>
+  // First visit of this browser session: auto-open the choice dialog. The
+  // banner stays visible regardless, so the actions are always reachable.
+  if (!sessionStorage.getItem('swmLegacyPrompted')) {
+    sessionStorage.setItem('swmLegacyPrompted', '1');
+<?if ($legacyCfg):?>
+    swal({title: "_(Old S3 Sleep plugin detected)_",
+          text: "_(Sleep & Wake Manager and Dynamix S3 Sleep cannot run together. Import your old settings, or start fresh with the defaults? You can remove the old plugin from the banner at the top at any time.)_",
+          type: "warning", showCancelButton: true,
+          confirmButtonText: "_(Import old settings)_", cancelButtonText: "_(Start fresh)_"},
+      function(doImport) { if (doImport) SwmLegacy.import(); });
+<?else:?>
+    swal("_(Old S3 Sleep plugin detected)_",
+      "_(The old plugin is still installed and must be removed before Sleep & Wake Manager can run its service. It has no saved settings to import. Use the Remove old plugin button in the banner at the top when you are ready.)_", "warning");
+<?endif;?>
+  }
+<?endif;?>
+});
+</script>
+
+<div id="swm-sumwrap" class="swm-sumwrap" onclick="if(event.target===this)SwmSummary.close()">
+  <div class="swm-sumbox">
+    <div class="swm-sumhead">
+      <b>_(Settings summary)_</b>
+      <span class="swm-sumnote">_(safe to paste into a forum post)_</span>
+      <a href="#" class="swm-sumclose" onclick="SwmSummary.close();return false">&#10005;</a>
+    </div>
+    <textarea id="swm-sumtext" class="swm-sumtext" readonly spellcheck="false"></textarea>
+    <div id="swm-sumlegend" class="swm-sumlegend"></div>
+    <div class="swm-sumfoot">
+      <label id="swm-sumnameswrap" style="display:none"><input type="checkbox" id="swm-sumnames" onchange="SwmSummary.load()"> _(include real names)_</label>
+      <span class="swm-sumgrow"></span>
+      <input type="button" id="swm-sumcopy" value="_(Copy)_" onclick="SwmSummary.copy()">
+      <input type="button" value="_(Close)_" onclick="SwmSummary.close()">
+    </div>
+  </div>
+</div>
+
+<script>
+var SwmSummary = {
+  url: '/plugins/<?=$swm?>/include/summarydata.php',
+
+  open: function() { $('#swm-sumwrap').css('display', 'flex'); SwmSummary.load(); },
+  close: function() { $('#swm-sumwrap').hide(); },
+
+  load: function() {
+    var names = $('#swm-sumnames').is(':checked') ? 1 : 0;
+    $('#swm-sumtext').val("_(reading your settings)_...");
+    $.getJSON(SwmSummary.url + '?names=' + names, function(d) {
+      $('#swm-sumtext').val(d.text || '');
+      // Only offered when masking actually did something. On a config with no
+      // container, pool, host or process names in it there is nothing to
+      // unmask, and the control would just be a switch wired to nothing.
+      $('#swm-sumnameswrap').toggle((d.maskable || 0) > 0);
+      SwmSummary.legend(d.legend || []);
+    }).fail(function() {
+      $('#swm-sumtext').val("_(The summary could not be built.)_");
+      SwmSummary.legend([]);
+    });
+  },
+
+  /* The legend is the key that undoes the masking, so it is shown here and
+   * deliberately kept out of the text box - the box is what gets copied. */
+  legend: function(rows) {
+    var el = $('#swm-sumlegend');
+    if (!rows.length) { el.hide().empty(); return; }
+    var h = '<div class="swm-sumlegend-head">' +
+            "_(What the placeholders mean - shown here only, and not copied)_" + '</div><div>';
+    rows.forEach(function(r) {
+      h += '<span class="swm-sumpair"><code>' + SwmSettings.esc(r.pseudo) + '</code> = ' +
+           SwmSettings.esc(r.real) + '</span>';
+    });
+    el.html(h + '</div>').show();
+  },
+
+  copy: function() {
+    var ta = document.getElementById('swm-sumtext');
+    ta.removeAttribute('readonly'); ta.select(); ta.setSelectionRange(0, 999999);
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) {}
+    ta.setAttribute('readonly', 'readonly');
+    // navigator.clipboard needs a secure context, and plenty of people reach
+    // this webGUI over plain http on a LAN address - so execCommand first,
+    // and only fall back to the modern API when it is actually available.
+    if (!ok && navigator.clipboard) navigator.clipboard.writeText(ta.value).then(function() {
+      $('#swm-sumcopy').val("_(Copied)_");
+    });
+    if (ok) $('#swm-sumcopy').val("_(Copied)_");
+    setTimeout(function() { $('#swm-sumcopy').val("_(Copy)_"); }, 2000);
+  }
+};
+$(document).on('keydown', function(e) { if (e.key === 'Escape') SwmSummary.close(); });
+</script>

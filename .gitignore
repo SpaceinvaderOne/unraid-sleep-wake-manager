@@ -1,0 +1,42 @@
+# Hidden files and directories
+.*
+!.gitignore
+
+# Local notes
+docs/
+notes/
+*.private.md
+
+# --- local build and publishing config ---
+# plugin.conf names the test server; export-allow lists what the leak scan may
+# ignore, which tends to mean device and network names.
+plugin.conf
+export-allow
+
+# --- markdown except the README ---
+*.md
+!README.md
+Plugin-Tools/
+Engineering-Documents/
+
+# --- reference copies of other projects ---
+examples-of-plugins/
+pool-migration/
+
+# --- macOS ---
+Icon?
+
+# --- editors ---
+*.swp
+*~
+
+# --- Python bytecode, left behind when the test helper runs ---
+__pycache__/
+*.pyc
+
+# --- build leftovers ---
+*.bak
+*.orig
+*.rej
+*.tmp
+VERSION

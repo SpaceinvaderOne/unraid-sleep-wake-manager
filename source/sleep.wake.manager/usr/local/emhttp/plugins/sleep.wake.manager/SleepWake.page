@@ -1,0 +1,6 @@
+Menu="Utilities"
+Type="xmenu"
+Title="Sleep & Wake Manager"
+Icon="sleep.wake.manager.png"
+Tabs="true"
+---

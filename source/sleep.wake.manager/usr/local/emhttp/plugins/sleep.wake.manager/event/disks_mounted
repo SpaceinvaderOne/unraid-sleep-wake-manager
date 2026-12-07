@@ -1,0 +1,2 @@
+#!/bin/bash
+/usr/local/emhttp/plugins/sleep.wake.manager/scripts/rc.sleepwake start >/dev/null 2>&1

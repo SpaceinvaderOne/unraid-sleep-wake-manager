@@ -1,0 +1,120 @@
+Menu="SleepWake:3"
+Title="Assistant"
+Tag="comments-o"
+---
+<?PHP
+/* Sleep & Wake Manager - Assistant tab (experimental). GPL-2.0.
+ *
+ * A chat with a local Ollama model about this server's sleep diagnostics.
+ * Everything stays on the user's own hardware: the browser talks to
+ * include/ollama.php, which talks to the user's own Ollama, with the
+ * diagnostic bundle included unmasked because it never crosses the machine's
+ * trust boundary. The assistant can only advise - the endpoint has no path
+ * that writes configuration. */
+$swm = 'sleep.wake.manager';
+$cfg = parse_plugin_cfg($swm);
+$swmCsrf = (string)(@parse_ini_file('/var/local/emhttp/var.ini')['csrf_token'] ?? '');
+$swmAiUrl = trim((string)($cfg['ollamaUrl'] ?? ''));
+$swmAiModel = trim((string)($cfg['ollamaModel'] ?? ''));
+?>
+<link rel="stylesheet" href="/plugins/<?=$swm?>/sleepwake.css?v=<?=filemtime("$docroot/plugins/$swm/sleepwake.css")?>">
+
+<div class="swm-ai">
+  <div class="swm-ai-head">
+    <b>_(Sleep assistant)_</b>
+    <span class="swm-badge">_(EXPERIMENTAL)_</span>
+    <span class="swm-ai-sub">_(runs on your own Ollama - nothing leaves this machine · it advises, you decide: it cannot change any setting)_</span>
+  </div>
+
+<?if ($swmAiUrl === ''):?>
+  <div class="swm-ai-setup">
+    _(This tab talks to an Ollama server on your own network. Point the plugin at one under)_
+    <a href="/Settings/SleepWake?tab=2">_(Settings → Advanced → Ollama assistant)_</a>,
+    _(press Test to pick a model, then come back here)_.
+  </div>
+<?else:?>
+  <div id="swm-ai-log" class="swm-ai-log">
+    <div class="swm-ai-msg swm-ai-bot">_(Ask about this server's sleep. I read the same live diagnostics as the Report tab)_ &mdash;
+      <?=htmlspecialchars($swmAiModel !== '' ? $swmAiModel : '')?></div>
+  </div>
+  <div class="swm-ai-starters" id="swm-ai-starters">
+    <a href="#" onclick="SwmAI.ask(this.textContent);return false">_(Why isn't my server sleeping?)_</a>
+    <a href="#" onclick="SwmAI.ask(this.textContent);return false">_(What should my network limit be?)_</a>
+    <a href="#" onclick="SwmAI.ask(this.textContent);return false">_(Summarise the last 7 days)_</a>
+  </div>
+  <div class="swm-ai-input">
+    <textarea id="swm-ai-text" rows="2" placeholder="_(ask about sleep, schedules, blockers)_..."></textarea>
+    <input type="button" id="swm-ai-send" value="_(Send)_" onclick="SwmAI.send()">
+  </div>
+<?endif;?>
+</div>
+
+<script>
+var SwmAI = {
+  url: '/plugins/<?=$swm?>/include/ollama.php',
+  ollama: '<?=htmlspecialchars($swmAiUrl)?>',
+  model: '<?=htmlspecialchars($swmAiModel)?>',
+  csrf: '<?=htmlspecialchars($swmCsrf)?>',
+  history: [],
+  busy: false,
+
+  esc: function(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+    });
+  },
+
+  add: function(role, text) {
+    // A model reply is untrusted output, so it is escaped in full - and then
+    // exactly one whitelisted form is re-introduced: paired ** becomes bold,
+    // because models emit it constantly and literal asterisks read as noise.
+    // The substitution runs on already-escaped text and injects only bare
+    // <b> tags, so nothing a model writes can become markup.
+    var safe = SwmAI.esc(text).replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+    $('#swm-ai-log').append(
+      $('<div>').addClass('swm-ai-msg ' + (role === 'user' ? 'swm-ai-user' : 'swm-ai-bot')).html(safe));
+    var log = document.getElementById('swm-ai-log');
+    log.scrollTop = log.scrollHeight;
+  },
+
+  ask: function(q) { $('#swm-ai-text').val(q); SwmAI.send(); },
+
+  send: function() {
+    if (SwmAI.busy) return;
+    var q = $.trim($('#swm-ai-text').val());
+    if (!q) return;
+    if (!SwmAI.model) { SwmAI.add('bot', "_(Pick a model first: Settings → Advanced → Ollama assistant → Test.)_"); return; }
+    $('#swm-ai-text').val('');
+    $('#swm-ai-starters').hide();
+    SwmAI.history.push({role: 'user', content: q});
+    SwmAI.add('user', q);
+    SwmAI.busy = true;
+    $('#swm-ai-send').prop('disabled', true).val("_(thinking)_...");
+    var thinking = $('<div>').addClass('swm-ai-msg swm-ai-bot swm-ai-wait')
+      .text("_(reading the live diagnostics and thinking - a local model can take a minute)_...");
+    $('#swm-ai-log').append(thinking);
+
+    $.ajax({
+      url: SwmAI.url, method: 'POST', dataType: 'json', timeout: 320000,
+      data: {action: 'chat', url: SwmAI.ollama, model: SwmAI.model,
+             messages: JSON.stringify(SwmAI.history), csrf_token: SwmAI.csrf}
+    }).done(function(r) {
+      thinking.remove();
+      if (!r.ok) { SwmAI.add('bot', '⚠ ' + (r.error || 'no reply')); return; }
+      SwmAI.history.push({role: 'assistant', content: r.reply});
+      SwmAI.add('bot', r.reply);
+    }).fail(function() {
+      thinking.remove();
+      SwmAI.add('bot', '⚠ ' + "_(Ollama did not answer - is it running, and is the URL right under Settings → Advanced?)_");
+    }).always(function() {
+      SwmAI.busy = false;
+      $('#swm-ai-send').prop('disabled', false).val("_(Send)_");
+    });
+  }
+};
+$(function() {
+  $('#swm-ai-text').on('keydown', function(e) {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); SwmAI.send(); }
+  });
+});
+</script>

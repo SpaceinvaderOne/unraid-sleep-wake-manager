@@ -1,0 +1,32 @@
+Menu="SleepWake:6"
+Title="About"
+Tag="info"
+---
+<?PHP
+/* Sleep & Wake Manager - About tab. GPL-2.0.
+ * Replaces Dynamix S3 Sleep by Ronald van den Berg (bonienl). */
+$swm = 'sleep.wake.manager';
+$swmVer = trim((string)@shell_exec("$docroot/plugins/$swm/scripts/sleepwake version"));
+$swmVer = preg_replace('/^sleepwake\s+/', '', $swmVer);
+?>
+<link rel="stylesheet" href="/plugins/<?=$swm?>/sleepwake.css?v=<?=filemtime("$docroot/plugins/$swm/sleepwake.css")?>">
+
+<div class="swm-section">_(Sleep & Wake Manager)_</div>
+
+_(Puts your Unraid server to sleep when nobody's using it, and brings it back when you need it)_.
+
+_(Version)_: <?=htmlspecialchars($swmVer)?> &nbsp;&nbsp; _(Licence)_: GPL-2.0
+
+<div class="swm-section">_(In memory of Ronald van den Berg)_</div>
+
+_(This plugin continues the work of Ronald van den Berg, bonienl on the Unraid forums, who made a lot of excellent plugins for Unraid including the Dynamix S3 Sleep plugin that this one replaces. Ronald passed away in November 2025)_.
+
+_(I was honoured to know Ronald personally. He always had time for a question, however small, and he knew more about Unraid than just about anyone. Someone I looked up to)_.
+
+_(Sleep & Wake Manager is a new plugin, written from scratch, that takes over from his. A few small routines come from his original, with thanks)_.
+
+<div class="swm-section">_(Help and support)_</div>
+
+_(Found a bug, or something not behaving?)_ _(Open an issue on GitHub)_: https://github.com/SpaceinvaderOne/unraid-sleep-wake-manager/issues
+
+_(If something's not working the way you expect, the Guide tab has a troubleshooting section, and the Check this server button on the Status tab will tell you whether your hardware can sleep and wake at all)_.

@@ -1,0 +1,3625 @@
+#!/bin/bash
+# sleepwake — Sleep & Wake Manager daemon
+# GPL-2.0. Replaces Dynamix S3 Sleep by Ronald van den Berg (bonienl); a few
+# session-check routines come from it.
+# The build stamps the package version into VERSION beside the payload. Fall
+# back to the string below when running straight from a source tree.
+version=$(cat "${SWM_PLUGIN_DIR:-/usr/local/emhttp/plugins/sleep.wake.manager}/VERSION" 2>/dev/null || echo 0.0.0-dev)
+
+: "${SWM_CFG:=/boot/config/plugins/sleep.wake.manager/sleep.wake.manager.cfg}"
+: "${SWM_RUN:=/var/run/sleep.wake.manager}"
+: "${SWM_PROC:=/proc}"
+: "${SWM_SYS:=/sys}"
+: "${SWM_DISKS_INI:=/var/local/emhttp/disks.ini}"
+: "${SWM_BY_ID:=/dev/disk/by-id}"
+# seconds to allow the network back before calling it a problem; 0 checks once
+: "${SWM_HEALTH_WAIT:=60}"
+# seconds to wait on the slow name sources (mDNS, NetBIOS) before giving up
+: "${SWM_NAME_TIMEOUT:=2}"
+# how long a resolved name stays good enough to reuse without asking again
+: "${SWM_NAME_TTL:=600}"
+# Anything the daemon has to EXECUTE must live here, not in SWM_RUN: Unraid
+# mounts /run noexec, so a script staged there is refused by the kernel with
+# rc 126 however correct its permissions look. This is why the User Scripts
+# plugin stages its own copies under /tmp too.
+: "${SWM_EXEC:=/tmp/sleep.wake.manager}"
+: "${SWM_ACPI_WAKEUP:=/proc/acpi/wakeup}"
+: "${SWM_DISK_CFG:=/boot/config/disk.cfg}"
+: "${SWM_SAVINGS:=/boot/config/plugins/sleep.wake.manager/savings.cfg}"
+: "${SWM_IDENT:=/boot/config/ident.cfg}"
+: "${SWM_SCRIPTS:=/usr/local/emhttp/plugins/sleep.wake.manager/scripts}"
+: "${SWM_LOCK:=/var/lock/sleepwake.lck}"
+: "${SWM_FLASH_LOG_DIR:=/boot/logs}"
+: "${SWM_NOTIFY:=/usr/local/emhttp/webGui/scripts/notify}"
+# Per-minute history. The buffer lives on tmpfs and is copied to flash only
+# when the daemon stops, so a reboot or a shutdown keeps it without writing to
+# the boot device on a timer.
+#
+# The buffer must hold the Report tab's longest period, a week, with a day to
+# spare. A daemon that runs for days without stopping never flushes, so any
+# line trimmed from here before then is gone for good, and the report shows a
+# night the server spent asleep as a gap with no record. A week of lines is
+# under half a megabyte of RAM.
+: "${SWM_HISTORY:=/boot/config/plugins/sleep.wake.manager/history}"
+: "${SWM_TRACE_MAX:=11520}"         # 8 days at one line a minute
+: "${SWM_TRACE_KEEP:=604800}"       # a week of history on flash
+: "${SWM_ATTR_REFRESH:=300}"        # how often the container list is re-read
+
+# The maxSleepHours fallback's internal label - never shown verbatim, the UI
+# maps it to "(safety net)". A wake time entry is split on "," before its own
+# "=" is ever parsed, so a "," can never survive inside a user-typed label:
+# embedding one here guarantees a user naming their own wake time "safety"
+# can never collide with the fallback's own marker.
+SWM_SAFETY_LABEL=',safety'
+# The switch-over alarm's internal label: the wake that lets a shutdown window
+# shut down a server that was asleep. Same comma trick as the safety net.
+SWM_SWITCHOVER_LABEL=',switchover'
+
+swm_now() { date +%s; }
+swm_localtime() { date '+%w %H %M'; }
+
+swm_log() {
+  [[ ${SWM_OBSERVE:-0} == 1 ]] && return 0
+  case ${swm_debug:-0} in
+    1) logger -t sleepwake "$1"; echo "$(date): $1" >>"$SWM_FLASH_LOG_DIR/sleepwake.log" ;;
+    2) logger -t sleepwake "$1" ;;
+    3) echo "$(date): $1" >>"$SWM_FLASH_LOG_DIR/sleepwake.log" ;;
+    4) echo "$1" >&2 ;;
+  esac
+}
+
+swm_split() { # $1 = comma-separated list -> SWM_SPLIT array
+  # `for x in $list` under IFF=',' still pathname-expands each field, so a
+  # process name like "log*" would silently become every matching file in the
+  # daemon's cwd (/usr/local/emhttp) and stop matching anything. `read -a`
+  # never globs. Config values are single-line, so stopping at a newline is
+  # the safe reading of a malformed one.
+  SWM_SPLIT=()
+  local IFS=','
+  read -ra SWM_SPLIT <<<"$1"
+}
+
+swm_log_once() { # $1 = marker filename under $SWM_RUN, $2 = message
+  # Every gate/monitor runs as `$(fn)` in swm_eval_checks - a subshell - so a
+  # plain variable flag set inside the function is gone by the next cycle and
+  # this would log (and on debug 1/3, hit the flash log) every single cycle
+  # forever. A marker file on tmpfs survives the subshell the same way
+  # blockers.csv does.
+  [[ ${SWM_OBSERVE:-0} == 1 ]] && return 0
+  local marker="$SWM_RUN/$1"
+  [[ -f $marker ]] && return
+  mkdir -p "$SWM_RUN"; : >"$marker"
+  swm_log "$2"
+}
+
+swm_defaults() {
+  swm_service=0 swm_sleepWindows="" swm_sleepWindowStart="" swm_sleepWindowEnd="" swm_sleepDays="0,1,2,3,4,5,6"
+  swm_wakeTimes="" swm_minSleep=15 swm_idleMinutes=30 swm_maxSleepHours=0
+  swm_wakeForTasks="" swm_wakeLeadMinutes=10
+  swm_checkArray=yes swm_arrayExclude="" swm_checkPoolList="" swm_extraDisks="" swm_monitorMode=counters
+  swm_netThresholdKB="" swm_netInterface=""
+  swm_checkSSH=yes swm_checkTTY=no swm_checkSMB=yes swm_pingHosts="" swm_processList=""
+  swm_checkMover=yes swm_vmMode=policy swm_vmPolicies=""
+  swm_plexEnable=no swm_plexUrl="" swm_plexToken=""
+  swm_embyEnable=no swm_embyUrl="" swm_embyKey=""
+  swm_jellyfinEnable=no swm_jellyfinUrl="" swm_jellyfinKey=""
+  swm_gpuFix=no swm_gpuFailMode=cancel swm_wolOptions=g
+  swm_preScript="" swm_preFailMode=cancel swm_preTimeout=120 swm_postScript=""
+  swm_wolRelaySleep="" swm_wolRelayWake="" swm_holdoff=10 swm_notify=wake
+  swm_autoneg=yes swm_dhcpRenew=no swm_debug=0
+  swm_monitorDays=2 swm_monitorUntil=0
+  swm_restartContainers="" swm_healthCheck=yes
+  swm_preUserScripts="" swm_postUserScripts="" swm_userScriptWarnMinutes=30 swm_userScriptCeiling=0
+  swm_powerIdleW="" swm_powerSleepW=5 swm_powerRate="" swm_powerCurrency="" swm_powerCurrencySymbol=""
+}
+
+swm_int() { # $1 raw value, $2 fallback -> plain base-10 integer
+  # Values like "09" are not octal-safe in bash arithmetic ([[ 09 -gt 0 ]] is a
+  # fatal error, "010" silently means 8), and a cfg can be hand-edited, so every
+  # numeric setting is normalised here before it is ever used in arithmetic.
+  local v=$1
+  [[ $v =~ ^[0-9]+$ ]] || { echo "$2"; return; }
+  echo $((10#$v))
+}
+
+swm_normalize_csv() {
+  printf '%s\n' "$1" | sed 's/[[:space:]]*,[[:space:]]*/,/g;s/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+swm_load_config() {
+  swm_defaults
+  [[ -f $SWM_CFG ]] || return 0
+  local k v hadWins=0
+  while IFS='=' read -r k v || [[ -n $k ]]; do
+    [[ $k =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || continue
+    [[ $k == sleepWindows ]] && hadWins=1
+    v=${v%$'\r'}
+    v=${v#\"}; v=${v%\"}
+    v=${v%$'\r'}
+    printf -v "swm_$k" '%s' "$v"
+  done <"$SWM_CFG"
+  # A config carrying only the single start/end pair, as the legacy importer
+  # writes: turn it into the one-window list the rest of the daemon expects
+  if [[ $hadWins -eq 0 && -n $swm_sleepWindowStart && -n $swm_sleepWindowEnd ]]; then
+    swm_sleepWindows="$swm_sleepWindowStart-$swm_sleepWindowEnd"
+  fi
+  swm_idleMinutes=$(swm_int "$swm_idleMinutes" 30)
+  [[ $swm_idleMinutes -lt 1 ]] && swm_idleMinutes=30
+  swm_minSleep=$(swm_int "$swm_minSleep" 15)
+  swm_maxSleepHours=$(swm_int "$swm_maxSleepHours" 0)
+  swm_preTimeout=$(swm_int "$swm_preTimeout" 120)
+  [[ $swm_preTimeout -lt 5 ]] && swm_preTimeout=120
+  swm_holdoff=$(swm_int "$swm_holdoff" 10)
+  swm_userScriptWarnMinutes=$(swm_int "$swm_userScriptWarnMinutes" 30)
+  swm_userScriptCeiling=$(swm_int "$swm_userScriptCeiling" 0)
+  [[ -n $swm_netInterface ]] || swm_netInterface=$(swm_default_nic)
+  swm_wakeLeadMinutes=$(swm_int "$swm_wakeLeadMinutes" 10)
+  [[ -n $swm_netThresholdKB ]] && swm_netThresholdKB=$(swm_int "$swm_netThresholdKB" 0)
+  local ck
+  for ck in processList extraDisks arrayExclude pingHosts vmPolicies wolRelaySleep wolRelayWake wakeTimes sleepDays checkPoolList sleepWindows restartContainers wakeForTasks; do
+    eval "swm_$ck=\$(swm_normalize_csv \"\$swm_$ck\")"
+  done
+}
+
+swm_hm_to_sec() { # $1 = "HH:MM" -> seconds since midnight, or nothing + rc 1 if not a valid clock time
+  # Mirrors the UI's hm() exactly (1-2 digit hour, 2-digit minute, capped at
+  # 23:59) so the daemon and the strip never disagree about what a window
+  # means. The digit-count cap matters on its own: without it, an absurd
+  # value like a 20-digit hour would reach the arithmetic below and overflow
+  # bash's 64-bit integers into a large negative number - which then makes
+  # both comparisons in the caller true and silently grants sleep.
+  local h=${1%%:*} m=${1#*:}
+  [[ $h =~ ^[0-9]{1,2}$ && $m =~ ^[0-9]{2}$ ]] || return 1
+  h=$((10#$h)); m=$((10#$m))
+  [[ $h -le 23 && $m -le 59 ]] || return 1
+  echo $((h*3600 + m*60))
+}
+
+swm_default_action() { # -> what a window with no action of its own does
+  [[ $swm_service == 2 ]] && echo shutdown || echo sleep
+}
+
+swm_window_parse() { # $1 = one window token -> SWM_WP_* set, rc 1 when unparseable
+  # HH:MM-HH:MM[/option[/option...]][@d.d.d]
+  # Options, any order, each at most once: sleep | shutdown (this window's
+  # action), idle<N> (its idle minutes, 1-1440), nowake (do not wake a
+  # sleeping server so this shutdown window can act). Anything else makes
+  # the whole window unparseable, and an unparseable window is skipped, so
+  # a typo fails towards staying awake. schedule-strip.js and
+  # update.sleepwake.php implement exactly this grammar.
+  local w=$1 rest="" o
+  local -a optl=()
+  SWM_WP_S="" SWM_WP_E="" SWM_WP_DAYS="" SWM_WP_ACTION="" SWM_WP_IDLE="" SWM_WP_WAKE=yes
+  if [[ $w == *@* ]]; then
+    SWM_WP_DAYS=${w#*@}; w=${w%%@*}
+    [[ $SWM_WP_DAYS =~ ^[0-6](\.[0-6])*$ ]] || return 1
+  fi
+  if [[ $w == */* ]]; then
+    rest=${w#*/}; w=${w%%/*}
+    # A trailing slash - "…/sleep/" or bare "…/" - hides an empty option from
+    # `IFS='/' read -ra`, which drops a trailing empty field. Reject it here
+    # before the split ever sees it, so this grammar agrees with
+    # schedule-strip.js and update.sleepwake.php instead of being the
+    # permissive one of the three.
+    [[ -z $rest || $rest == */ ]] && return 1
+  fi
+  [[ $w == *-* ]] || return 1
+  SWM_WP_S=${w%%-*}; SWM_WP_E=${w#*-}
+  [[ -n $SWM_WP_S && -n $SWM_WP_E ]] || return 1
+  swm_hm_to_sec "$SWM_WP_S" >/dev/null || return 1
+  swm_hm_to_sec "$SWM_WP_E" >/dev/null || return 1
+  [[ -n $rest ]] && IFS='/' read -ra optl <<<"$rest"
+  for o in "${optl[@]}"; do
+    case $o in
+      sleep|shutdown) [[ -z $SWM_WP_ACTION ]] || return 1; SWM_WP_ACTION=$o ;;
+      idle[0-9]*)
+        [[ -z $SWM_WP_IDLE ]] || return 1
+        SWM_WP_IDLE=${o#idle}
+        [[ $SWM_WP_IDLE =~ ^[0-9]+$ ]] || return 1
+        # Strip padding, then bound the digit count before shell arithmetic:
+        # an oversized integer can wrap into an apparently valid idle time.
+        SWM_WP_IDLE=${SWM_WP_IDLE#"${SWM_WP_IDLE%%[!0]*}"}
+        [[ -n $SWM_WP_IDLE && ${#SWM_WP_IDLE} -le 4 ]] || return 1
+        SWM_WP_IDLE=$((10#$SWM_WP_IDLE))
+        [[ $SWM_WP_IDLE -ge 1 && $SWM_WP_IDLE -le 1440 ]] || return 1 ;;
+      nowake) [[ $SWM_WP_WAKE == yes ]] || return 1; SWM_WP_WAKE=no ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+swm_window_now() {
+  # Which window is in force right now, and what it says: SWM_WIN_OPEN
+  # (yes|no), SWM_WIN_ACTION (sleep|shutdown), SWM_WIN_IDLE (minutes),
+  # SWM_WIN_WAKE (yes|no), SWM_WIN_REASON (why not, when shut).
+  #
+  # Kept apart from the gate because swm_eval_checks runs every gate in a
+  # subshell, where nothing assigned inside survives. swm_cycle calls this
+  # in the main shell first, then the gate calls it again for its verdict.
+  local d h m; read -r d h m <<EOF
+$(swm_localtime)
+EOF
+  local cur=$((10#$h*3600 + 10#$m*60)) yd=$(( (10#$d + 6) % 7 ))
+  SWM_WIN_OPEN=no; SWM_WIN_ACTION=$(swm_default_action); SWM_WIN_IDLE=$swm_idleMinutes; SWM_WIN_WAKE=yes; SWM_WIN_REASON=""
+  # No windows at all means every hour of an allowed day.
+  if [[ -z $swm_sleepWindows ]]; then
+    if [[ ",$swm_sleepDays," == *",$d,"* ]]; then SWM_WIN_OPEN=yes; else SWM_WIN_REASON="sleep not enabled on this day"; fi
+    return 0
+  fi
+  # A window belongs to the day it STARTS on, so "23:00-10:00 on Friday" means
+  # Friday night through into Saturday morning, which is what people mean by it.
+  # Both day lists are therefore tested against the start day, not against the
+  # day you happen to be standing in - otherwise that setting would grant Friday
+  # morning, which nobody asked for, and refuse Saturday morning, which they
+  # did. The savings projection in schedule-strip.js counts it the same way.
+  local w s e startday dayblocked="" matched="" mact="" act
+  swm_split "$swm_sleepWindows"
+  for w in "${SWM_SPLIT[@]}"; do
+    # A window this daemon cannot parse must never silently grant sleep.
+    swm_window_parse "$w" || continue
+    s=$(swm_hm_to_sec "$SWM_WP_S"); e=$(swm_hm_to_sec "$SWM_WP_E")
+    if [[ $s -le $e ]]; then
+      [[ $cur -ge $s && $cur -lt $e ]] || continue
+      startday=$d
+    elif [[ $cur -ge $s ]]; then
+      startday=$d                     # the evening half: it began today
+    elif [[ $cur -lt $e ]]; then
+      startday=$yd                    # the morning half: it began yesterday
+    else
+      continue
+    fi
+    [[ ",$swm_sleepDays," == *",$startday,"* ]] || { dayblocked=1; continue; }
+    [[ -z $SWM_WP_DAYS || ".$SWM_WP_DAYS." == *".$startday."* ]] || { dayblocked=1; continue; }
+    act=${SWM_WP_ACTION:-$(swm_default_action)}
+    if [[ -n $matched && $act != "$mact" ]]; then
+      # Two windows, two answers. The Settings page refuses to save this;
+      # a hand-edited cfg can still carry it. When the schedule cannot say
+      # what to do, do nothing - the same fail-safe as an unparseable window.
+      swm_log_once schedule.conflict "two sleep windows with different actions cover the same time - the server stays awake there until the schedule is fixed"
+      SWM_WIN_OPEN=no; SWM_WIN_ACTION=$(swm_default_action); SWM_WIN_IDLE=$swm_idleMinutes; SWM_WIN_WAKE=yes
+      SWM_WIN_REASON="two windows with different actions cover this time"
+      return 0
+    fi
+    [[ -n $matched ]] && continue     # same action twice: the first one's idle and wake flag stand
+    matched=1; mact=$act
+    SWM_WIN_OPEN=yes; SWM_WIN_ACTION=$act; SWM_WIN_IDLE=${SWM_WP_IDLE:-$swm_idleMinutes}; SWM_WIN_WAKE=$SWM_WP_WAKE
+  done
+  [[ $SWM_WIN_OPEN == yes ]] && return 0
+  # Distinguish "no window covers this time" from "one does, but not today",
+  # because they need different fixes.
+  if [[ -n $dayblocked ]]; then SWM_WIN_REASON="sleep not enabled on this day"
+  else SWM_WIN_REASON="outside allowed windows $swm_sleepWindows"; fi
+  return 0
+}
+
+swm_gate_schedule() {
+  swm_window_now
+  [[ $SWM_WIN_OPEN == yes ]] && return 0
+  echo "$SWM_WIN_REASON"; return 1
+}
+
+swm_hm_of() { date -d "@$1" +%H:%M 2>/dev/null || date -r "$1" +%H:%M; }
+
+swm_utc_offset() { # epoch -> local UTC offset in seconds
+  local z h m sign=1
+  z=$(date -d "@$1" +%z 2>/dev/null || date -r "$1" +%z 2>/dev/null) || return 1
+  [[ $z =~ ^[+-][0-9]{4}$ ]] || return 1
+  [[ $z == -* ]] && sign=-1
+  h=${z:1:2}; m=${z:3:2}
+  echo $((sign * (10#$h * 3600 + 10#$m * 60)))
+}
+
+swm_offset_segments() { # start end -> constant-offset epoch intervals
+  # Probe six-hour blocks, then bisect clock changes to the exact second.
+  # Current timezone rules have at most one transition in each such block.
+  # Computing this once for the horizon avoids ambiguous local date parsing.
+  local start=$1 end=$2 left=$1 right off next lo hi mid mo
+  off=$(swm_utc_offset "$left") || return 1
+  while [[ $left -lt $end ]]; do
+    right=$((left + 21600)); [[ $right -gt $end ]] && right=$end
+    next=$(swm_utc_offset "$right") || return 1
+    if [[ $next != "$off" ]]; then
+      lo=$left; hi=$right
+      while [[ $((hi - lo)) -gt 1 ]]; do
+        mid=$(((lo + hi) / 2)); mo=$(swm_utc_offset "$mid") || return 1
+        if [[ $mo == "$off" ]]; then lo=$mid; else hi=$mid; fi
+      done
+      printf '%s %s %s\n' "$start" "$hi" "$off"
+      start=$hi; off=$next
+    fi
+    left=$right
+  done
+  printf '%s %s %s\n' "$start" "$end" "$off"
+}
+
+swm_schedule_spans() {
+  # Every window occurrence from yesterday to a week ahead, as
+  # "start end action idle wake" in real calendar seconds. Yesterday is
+  # included because a window that belongs to yesterday can still be running
+  # now. Walk calendar labels in UTC, then map them through the local offset
+  # intervals: missing clock minutes never occur; repeated ones occur twice.
+  local now ymd; now=$(swm_now)
+  ymd=$(date -d "@$now" +%Y-%m-%d 2>/dev/null || date -r "$now" +%Y-%m-%d 2>/dev/null)
+  [[ -n $ymd && -n $swm_sleepWindows ]] || return 0
+  local i anchor base dymd dow tomorrow endymd w s e segments a b off lo hi first last
+  local -a days=()
+  # UTC is only a coordinate system for calendar labels here, not the user's
+  # timezone. Intersect each civil range with the real local-offset segments.
+  base=$(date -u -d "$ymd 12:00:00" +%s 2>/dev/null || date -u -j -f '%Y-%m-%d %H:%M:%S' "$ymd 12:00:00" +%s 2>/dev/null)
+  [[ -n $base ]] || return 0
+  segments=$(swm_offset_segments "$((base - 3 * 86400))" "$((base + 10 * 86400))") || return 0
+  for i in -1 0 1 2 3 4 5 6 7; do
+    anchor=$((base + i * 86400))
+    read -r dymd dow <<EOF
+$(date -u -d "@$anchor" +'%Y-%m-%d %w' 2>/dev/null || date -u -r "$anchor" +'%Y-%m-%d %w' 2>/dev/null)
+EOF
+    [[ -n $dymd ]] || continue
+    [[ ",$swm_sleepDays," == *",$dow,"* ]] || continue
+    tomorrow=$(date -u -d "@$((anchor + 86400))" +%Y-%m-%d 2>/dev/null || date -u -r "$((anchor + 86400))" +%Y-%m-%d 2>/dev/null)
+    [[ -n $tomorrow ]] || continue
+    days[${#days[@]}]="$dymd $dow $tomorrow"
+  done
+  # Keep configuration order across all start dates. On a same-action
+  # overlap, the first token's idle and wake flag win in the civil gate.
+  swm_split "$swm_sleepWindows"
+  for w in "${SWM_SPLIT[@]}"; do
+    swm_window_parse "$w" || continue
+    for i in "${days[@]}"; do
+      read -r dymd dow tomorrow <<<"$i"
+      [[ -z $SWM_WP_DAYS || ".$SWM_WP_DAYS." == *".$dow."* ]] || continue
+      s=$(swm_hm_to_sec "$SWM_WP_S"); e=$(swm_hm_to_sec "$SWM_WP_E")
+      # Construct each endpoint in local calendar time, not elapsed seconds
+      # from midnight: a clock-change day need not contain 24 hours.
+      # An overnight window still belongs to the day it starts on.
+      [[ $s -eq $e ]] && continue       # empty in the civil-time gate too
+      endymd=$dymd; [[ $e -lt $s ]] && endymd=$tomorrow
+      s=$(date -u -d "$dymd $SWM_WP_S:00" +%s 2>/dev/null || date -u -j -f '%Y-%m-%d %H:%M:%S' "$dymd $SWM_WP_S:00" +%s 2>/dev/null)
+      e=$(date -u -d "$endymd $SWM_WP_E:00" +%s 2>/dev/null || date -u -j -f '%Y-%m-%d %H:%M:%S' "$endymd $SWM_WP_E:00" +%s 2>/dev/null)
+      [[ -n $s && -n $e && $e -gt $s ]] || continue
+      first=""; last=""
+      while read -r a b off; do
+        lo=$((s - off)); hi=$((e - off))
+        [[ $lo -lt $a ]] && lo=$a
+        [[ $hi -gt $b ]] && hi=$b
+        [[ $hi -gt $lo ]] || continue
+        # Merge adjacent pieces: an offset change inside an open window is
+        # not itself a schedule boundary. A fold can also leave a real gap.
+        if [[ -n $last && $lo -ne $last ]]; then
+          printf '%s %s %s %s %s\n' "$first" "$last" "${SWM_WP_ACTION:-$(swm_default_action)}" "${SWM_WP_IDLE:-$swm_idleMinutes}" "$SWM_WP_WAKE"
+          first=""
+        fi
+        [[ -n $first ]] || first=$lo
+        last=$hi
+      done <<EOF
+$segments
+EOF
+      [[ -n $first ]] && printf '%s %s %s %s %s\n' "$first" "$last" "${SWM_WP_ACTION:-$(swm_default_action)}" "${SWM_WP_IDLE:-$swm_idleMinutes}" "$SWM_WP_WAKE"
+    done
+  done
+}
+
+swm_window_next() {
+  # When the sleep window next opens, or when the one we are in closes.
+  # No windows at all means every hour of an allowed day, so there is no
+  # opening or closing to report.
+  [[ -n $swm_sleepWindows ]] || { echo always; return 0; }
+  local now a b inclose="" nextopen=""; now=$(swm_now)
+  while read -r a b _; do
+    [[ -n $a && $b -gt $a ]] || continue
+    if [[ $now -ge $a && $now -lt $b ]]; then
+      [[ -z $inclose || $b -gt $inclose ]] && inclose=$b
+    elif [[ $a -gt $now ]]; then
+      [[ -z $nextopen || $a -lt $nextopen ]] && nextopen=$a
+    fi
+  done <<EOF
+$(swm_schedule_spans)
+EOF
+  if [[ -n $inclose ]]; then echo "open $inclose"
+  elif [[ -n $nextopen ]]; then echo "shut $nextopen"
+  fi
+}
+
+swm_window_at() { # $1 = epoch -> SWM_AT_OPEN yes|no, SWM_AT_ACTION, SWM_AT_IDLE, SWM_AT_WAKE
+  # The schedule at some other moment, from the spans. A caller that needs
+  # this for many moments sets `local SWM_SPANS=$(swm_schedule_spans)` once;
+  # bash's dynamic scoping makes it visible here and saves the recompute.
+  local t=$1 a b act idle wake spans
+  SWM_AT_OPEN=no; SWM_AT_ACTION=$(swm_default_action); SWM_AT_IDLE=$swm_idleMinutes; SWM_AT_WAKE=yes
+  if [[ -z $swm_sleepWindows ]]; then
+    local dow; dow=$(date -d "@$t" +%w 2>/dev/null || date -r "$t" +%w 2>/dev/null)
+    [[ ",$swm_sleepDays," == *",$dow,"* ]] && SWM_AT_OPEN=yes
+    return 0
+  fi
+  if [[ -n ${SWM_SPANS+x} ]]; then spans=$SWM_SPANS; else spans=$(swm_schedule_spans); fi
+  while read -r a b act idle wake; do
+    [[ -n $a && $t -ge $a && $t -lt $b ]] || continue
+    if [[ $SWM_AT_OPEN == yes && $act != "$SWM_AT_ACTION" ]]; then
+      # the same conflict rule as swm_window_now: two answers means none
+      SWM_AT_OPEN=no; SWM_AT_ACTION=$(swm_default_action); SWM_AT_IDLE=$swm_idleMinutes; SWM_AT_WAKE=yes
+      return 0
+    fi
+    [[ $SWM_AT_OPEN == yes ]] && continue
+    SWM_AT_OPEN=yes; SWM_AT_ACTION=$act; SWM_AT_IDLE=$idle; SWM_AT_WAKE=$wake
+  done <<EOF
+$spans
+EOF
+  return 0
+}
+
+swm_schedule_boundaries() { # [$1 = all] -> every span start and end, sorted, unique; only those after now unless "all"
+  local spans now=0
+  [[ ${1:-} == all ]] || now=$(swm_now)
+  if [[ -n ${SWM_SPANS+x} ]]; then spans=$SWM_SPANS; else spans=$(swm_schedule_spans); fi
+  printf '%s\n' "$spans" | awk -v n="$now" 'NF { if ($1 > n) print $1; if ($2 > n) print $2 }' | sort -n | uniq
+}
+
+swm_schedule_next() { # -> "always" | "<epoch> <open|shut> <action> <idle> <wake>" | nothing within a week
+  [[ -n $swm_sleepWindows ]] || { echo always; return 0; }
+  local SWM_SPANS; SWM_SPANS=$(swm_schedule_spans)
+  local b; b=$(swm_schedule_boundaries | head -1)
+  [[ -n $b ]] || return 0
+  swm_window_at "$b"
+  local st=shut; [[ $SWM_AT_OPEN == yes ]] && st=open
+  echo "$b $st $SWM_AT_ACTION $SWM_AT_IDLE $SWM_AT_WAKE"
+}
+
+swm_switchover_next() { # -> "<epoch> <leadMinutes>" for the next moment a shutdown window opens over time the server could have been asleep in
+  # Only a switch INTO shutdown counts. A boundary between two shutdown
+  # windows changes nothing, and nothing sleeps inside a shutdown window, so
+  # there would be nobody to wake. Monitor never sleeps, so never arms one.
+  swm_monitoring && return 0
+  [[ -n $swm_sleepWindows ]] || return 0
+  local SWM_SPANS; SWM_SPANS=$(swm_schedule_spans)
+  local b idle wake prev
+  while read -r b; do
+    [[ -n $b ]] || continue
+    swm_window_at "$b"
+    [[ $SWM_AT_OPEN == yes && $SWM_AT_ACTION == shutdown ]] || continue
+    idle=$SWM_AT_IDLE; wake=$SWM_AT_WAKE
+    # Could the server be asleep as this window opens? Yes if a sleep window
+    # runs right up to it, or if the window that ended last before a gap was
+    # a sleep window (asleep through the gap). A shutdown window before it,
+    # with or without a gap, means the server is off or awake, not asleep.
+    swm_window_at "$((b - 1))"
+    if [[ $SWM_AT_OPEN == yes ]]; then
+      [[ $SWM_AT_ACTION == sleep ]] || continue
+    else
+      prev=$(swm_schedule_boundaries all | awk -v b="$b" '$1 < b' | tail -1)
+      [[ -n $prev ]] || continue
+      swm_window_at "$((prev - 1))"
+      [[ $SWM_AT_OPEN == yes && $SWM_AT_ACTION == sleep ]] || continue
+    fi
+    # the first shutdown window opts out: do not skip ahead to a later one
+    [[ $wake == yes ]] || return 0
+    echo "$b $idle"; return 0
+  done <<EOF
+$(swm_schedule_boundaries)
+EOF
+  return 0
+}
+
+swm_next_wake() {
+  [[ -n $swm_wakeTimes ]] || return 0
+  # Real calendar time throughout - mirrors swm_cron_next, including its noon
+  # anchor (see there for why). A wake time already passed today rolls to
+  # "tomorrow", and adding a flat 86400 seconds to $now for that drifts the
+  # result by an hour across a DST transition; date/time both come from ONE
+  # `date` call on $now so they can never disagree with each other either.
+  local now ymd cur_h cur_m
+  now=$(swm_now)
+  read -r ymd cur_h cur_m <<EOF
+$(date -d "@$now" +'%Y-%m-%d %H %M' 2>/dev/null || date -r "$now" +'%Y-%m-%d %H %M')
+EOF
+  [[ -n $ymd ]] || return 0
+  local cur=$((10#$cur_h*3600 + 10#$cur_m*60))
+  local tomorrow="" entry t lab tsec cand best="" bestlab=""
+  swm_split "$swm_wakeTimes"
+  for entry in "${SWM_SPLIT[@]}"; do
+    t=${entry%%=*}; lab=${entry#*=}; [[ $lab == "$entry" ]] && lab=""
+    tsec=$(swm_hm_to_sec "$t") || continue
+    if [[ $tsec -gt $cur ]]; then
+      # Resolve through `date` rather than adding seconds to now. A clock
+      # delta is wrong whenever a daylight-saving transition falls between
+      # now and the target later today, so this matches the "tomorrow"
+      # branch below and every candidate in swm_cron_next. The guard keeps
+      # it from ever handing back a time that has already passed.
+      cand=$(date -d "$ymd $t:00" +%s 2>/dev/null || date -j -f '%Y-%m-%d %H:%M:%S' "$ymd $t:00" +%s 2>/dev/null)
+      [[ -n $cand && $cand -gt $now ]] || continue
+    else
+      if [[ -z $tomorrow ]]; then
+        # noon-anchored day step, immune to the +-1 hour a transition can
+        # cause: never close enough to noon to cross into the wrong date
+        local anchor
+        anchor=$(date -d "$ymd 12:00:00" +%s 2>/dev/null || date -j -f '%Y-%m-%d %H:%M:%S' "$ymd 12:00:00" +%s 2>/dev/null)
+        [[ -n $anchor ]] || continue
+        tomorrow=$(date -d "@$((anchor + 86400))" +%Y-%m-%d 2>/dev/null || date -r "$((anchor + 86400))" +%Y-%m-%d 2>/dev/null)
+        [[ -n $tomorrow ]] || continue
+      fi
+      cand=$(date -d "$tomorrow $t:00" +%s 2>/dev/null || date -j -f '%Y-%m-%d %H:%M:%S' "$tomorrow $t:00" +%s 2>/dev/null)
+      [[ -n $cand ]] || continue
+    fi
+    if [[ -z $best || $cand -lt $best ]]; then best=$cand; bestlab=$lab; fi
+  done
+  [[ -n $best ]] && echo "$best $bestlab"
+}
+
+swm_cron_match() { # $1 field spec, $2 value, $3 field minimum (default 0; day-of-month/month start at 1) -> rc 0 when it matches
+  local spec=$1 val=$2 minv=${3:-0} part
+  [[ $spec == '*' ]] && return 0
+  # split on "," into an array and iterate it QUOTED ("${parts[@]}") rather
+  # than `for part in $spec`: an unquoted split on a spec containing "*"
+  # (the ordinary wildcard, or a "*/n" step) is a live pathname-expansion
+  # hazard: the field would be replaced by whatever filenames happen to match
+  # in the daemon's working directory, rather than staying a number
+  local parts
+  IFS=',' read -ra parts <<<"$spec"
+  for part in "${parts[@]}"; do
+    if [[ $part == */* ]]; then
+      local step=${part#*/}
+      # */0 is nonsensical (division by zero); */n means "every n-th value
+      # from the field's own minimum" - 0,10,20,... for minute but 1,11,21,31
+      # for day-of-month, not 10,20,30
+      [[ $step =~ ^[0-9]+$ ]] && [[ $((10#$step)) -gt 0 ]] &&
+        [[ $(( ($((10#$val)) - $((10#$minv))) % $((10#$step)) )) -eq 0 ]] && return 0
+    elif [[ $part =~ ^[0-9]+$ ]]; then
+      [[ $((10#$part)) -eq $((10#$val)) ]] && return 0
+    fi
+  done
+  return 1
+}
+
+swm_dow_canon() { # $1 dow spec -> spec with a bare "7" token mapped to "0"
+  # POSIX: day-of-week 0 and 7 both mean Sunday. Only a standalone numeric
+  # token is rewritten - the grammar this daemon supports has no ranges, so
+  # that is the only form "7" can appear in.
+  local spec=$1
+  [[ $spec == '*' ]] && { printf '%s' "$spec"; return; }
+  # see swm_cron_match above for why this must not be an unquoted split
+  local parts part out=
+  IFS=',' read -ra parts <<<"$spec"
+  for part in "${parts[@]}"; do
+    [[ $part == 7 ]] && part=0
+    if [[ -z $out ]]; then out=$part; else out="$out,$part"; fi
+  done
+  printf '%s' "$out"
+}
+
+swm_cron_next() { # $1 cron file -> epoch of the next run of its first non-comment entry, or nothing
+  # Only the common forms are supported (*, n, lists, */n) - that covers every
+  # schedule Unraid itself writes, plus a POSIX day-of-month/day-of-week OR
+  # for a hand-written Custom schedule that restricts both. Days are scanned
+  # first, and only ONE `date` call converts a wall-clock guess into a real
+  # epoch, and only once a matching (day, hour, minute) has been settled on
+  # by plain integer arithmetic - never per candidate minute. That keeps a
+  # pathological "* * * * *" entry to roughly one `date` fork per day
+  # inspected (usually just one), not up to 1440 for a minute-by-minute scan.
+  # swm_wake_deadline calls this while its own IFS is set to ',' to split
+  # wakeForTasks - a caller's IFS otherwise leaks into every `read` below and
+  # silently breaks the space-separated field split, so pin it back here.
+  local f=$1 line mi h dom mon dow now IFS=$' \t\n'
+  [[ -f $f ]] || return 0
+  line=$(grep -vE '^\s*(#|$)' "$f" 2>/dev/null | head -1)
+  [[ -n $line ]] || return 0
+  # the fields after dow (redirections, process substitution on the mover
+  # line) are swallowed whole by the last read variable and never parsed
+  read -r mi h dom mon dow _ <<EOF
+$line
+EOF
+  [[ -n $dow ]] || return 0
+  dow=$(swm_dow_canon "$dow")
+  now=$(swm_now)
+  # deliberately NOT swm_localtime() - that reads the real wall clock, which
+  # would ignore swm_now() (the seam the tests fake time through) and drift
+  # out of sync with it on any host whose real clock differs from $now. Both
+  # come from ONE `date` call so today's date and today's time-of-day can
+  # never disagree with each other.
+  local ymd0 cur_h cur_m
+  read -r ymd0 cur_h cur_m <<EOF
+$(date -d "@$now" +'%Y-%m-%d %H %M' 2>/dev/null || date -r "$now" +'%Y-%m-%d %H %M')
+EOF
+  [[ -n $ymd0 ]] || return 0
+  cur_h=$((10#$cur_h)); cur_m=$((10#$cur_m))
+  # Anchor the day-walk at local NOON, not at $now itself: adding N*86400
+  # seconds to a clock near midnight can land on the wrong calendar day
+  # whenever a DST transition shifts the clock by an hour somewhere in
+  # between (e.g. 40 3 * * * evaluated at 23:00 the night before a UK
+  # spring-forward would land a whole day late). Noon is never within
+  # an hour of a transition, so this walk is immune to that +-1 hour drift.
+  local anchor
+  anchor=$(date -d "$ymd0 12:00:00" +%s 2>/dev/null || date -j -f '%Y-%m-%d %H:%M:%S' "$ymd0 12:00:00" +%s 2>/dev/null)
+  [[ -n $anchor ]] || return 0
+  # Which hours/minutes match at all is independent of the day, so work it
+  # out ONCE here rather than re-testing all 24*60 combinations on every one
+  # of up to 366 days. This is also what keeps an unmatchable field (a
+  # malformed "*/0", reachable only via a hand-edited Custom cron) cheap: an
+  # empty list bails out immediately instead of exhausting the whole day
+  # walk to discover nothing was ever going to match. Native arithmetic for
+  # loops throughout, deliberately not `$(seq ...)`, which forks a process
+  # per call and would otherwise do so once per hour inspected.
+  local hh mm valid_hours=() valid_mins=()
+  for ((hh = 0; hh < 24; hh++)); do
+    swm_cron_match "$h" "$hh" && valid_hours+=("$hh")
+  done
+  [[ ${#valid_hours[@]} -gt 0 ]] || return 0
+  for ((mm = 0; mm < 60; mm++)); do
+    swm_cron_match "$mi" "$mm" && valid_mins+=("$mm")
+  done
+  [[ ${#valid_mins[@]} -gt 0 ]] || return 0
+  local day
+  # 366 days guarantees a Yearly parity-check schedule always resolves, and
+  # still costs about one `date` fork per day inspected - the loop exits the
+  # moment a match is found, which is immediate for every schedule Unraid
+  # itself writes. A genuinely unsatisfiable expression (Feb 30) just
+  # exhausts the loop and returns nothing, rather than looping forever.
+  for ((day = 0; day <= 366; day++)); do
+    local epoch_day ymd wd dnum mnum floor found_hh found_mm domOK dowOK
+    epoch_day=$((anchor + day*86400))
+    read -r ymd wd <<EOF
+$(date -d "@$epoch_day" +'%Y-%m-%d %w' 2>/dev/null || date -r "$epoch_day" +'%Y-%m-%d %w')
+EOF
+    [[ -n $ymd ]] || continue
+    dnum=${ymd#*-*-}; mnum=${ymd#*-}; mnum=${mnum%%-*}
+    swm_cron_match "$mon" "$((10#$mnum))" 1 || continue
+    # POSIX: when BOTH day-of-month and day-of-week are restricted (neither
+    # is "*"), a day that matches EITHER field qualifies. If either is "*"
+    # this reduces to the normal AND against whichever field is real.
+    if swm_cron_match "$dom" "$((10#$dnum))" 1; then domOK=1; else domOK=0; fi
+    if swm_cron_match "$dow" "$wd"; then dowOK=1; else dowOK=0; fi
+    if [[ $dom == '*' || $dow == '*' ]]; then
+      [[ $domOK -eq 1 && $dowOK -eq 1 ]] || continue
+    else
+      [[ $domOK -eq 1 || $dowOK -eq 1 ]] || continue
+    fi
+    floor=-1
+    [[ $day -eq 0 ]] && floor=$((cur_h*60 + cur_m))
+    found_hh=""; found_mm=""
+    for hh in "${valid_hours[@]}"; do
+      for mm in "${valid_mins[@]}"; do
+        [[ $((hh*60 + mm)) -gt $floor ]] || continue
+        found_hh=$hh; found_mm=$mm; break 2
+      done
+    done
+    [[ -n $found_hh ]] || continue
+    local probe
+    probe=$(date -d "$ymd $(printf '%02d:%02d:00' "$found_hh" "$found_mm")" +%s 2>/dev/null) ||
+    probe=$(date -j -f '%Y-%m-%d %H:%M:%S' "$ymd $(printf '%02d:%02d:00' "$found_hh" "$found_mm")" +%s 2>/dev/null)
+    # belt and braces against any day-arithmetic/DST edge case above: never
+    # hand back a time that has already passed
+    [[ -n $probe && $probe -gt $now ]] && { echo "$probe"; return 0; }
+  done
+}
+
+swm_wake_deadline() {
+  # What to actually program into the RTC: the earliest of the user's next
+  # wake time, the maxSleepHours safety net, and any selected Unraid task
+  # (mover, parity check...) minus its lead time - whichever comes first.
+  # Without this a server whose WOL does not work can sleep until someone
+  # physically presses the power button, or sleep straight through the mover.
+  local now=$(swm_now) nw=$(swm_next_wake) cap="" best="" bestlab=""
+  if [[ -n $nw ]]; then best=${nw%% *}; bestlab=${nw#* }; fi
+  [[ ${swm_maxSleepHours:-0} -gt 0 ]] && cap=$((now + swm_maxSleepHours * 3600))
+  if [[ -n $cap ]] && { [[ -z $best ]] || [[ $cap -lt $best ]]; }; then best=$cap; bestlab=$SWM_SAFETY_LABEL; fi
+  local lead; lead=$(swm_int "${swm_wakeLeadMinutes:-10}" 10)
+  local path
+  swm_split "$swm_wakeForTasks"
+  for path in "${SWM_SPLIT[@]}"; do
+    [[ -n $path ]] || continue
+    local tnext cand lab
+    tnext=$(swm_cron_next "$path")
+    [[ -n $tnext ]] || continue
+    cand=$((tnext - lead*60))
+    # a lead time longer than the gap to an imminent task would put the
+    # candidate in the past - drop it rather than program a stale alarm
+    [[ $cand -gt $now ]] || continue
+    if [[ -z $best || $cand -lt $best ]]; then
+      lab=$(basename "$path"); lab=${lab%.cron}
+      best=$cand; bestlab=$lab
+    fi
+  done
+  # The switch-over. When a shutdown window follows the one we are about to
+  # sleep in, wake early enough that the ordinary countdown - that window's
+  # own idle time - ends as it opens. Only for a suspend: a powered-off
+  # server does not come back through the daemon's wake path, so an alarm
+  # for a window boundary would only switch it on for nothing. With no
+  # action given (the status line), the window in force decides. And only
+  # when a daemon will be there to run the countdown after the wake: a
+  # manual sleep with the daemon running still arms it (the daemon's own
+  # clamped countdown then shuts down a little late), but a manual sleep
+  # with no daemon - a one-shot `sleep-now` or `integration request-sleep`
+  # process that exits right after the wake - sleeps through, since nothing
+  # would be left to act on an early wake.
+  if [[ ${SWM_EXEC_ACTION:-$SWM_WIN_ACTION} == sleep ]] && swm_daemon_present; then
+    local so; so=$(swm_switchover_next)
+    if [[ -n $so ]]; then
+      local socand=$(( ${so%% *} - ${so#* } * 60 ))
+      # inside the lead already: the boundary itself is the moment to be awake
+      [[ $socand -gt $now ]] || socand=${so%% *}
+      if [[ -z $best || $socand -lt $best ]]; then best=$socand; bestlab=$SWM_SWITCHOVER_LABEL; fi
+    fi
+  fi
+  [[ -n $best ]] && echo "$best $bestlab"
+}
+
+swm_inhibit_set() { # $1 = minutes (0 = until released), $2 = optional source
+  # The file's FIRST field stays a bare epoch because scripts are documented to
+  # write one themselves. An optional second field records who set it, so the
+  # automatic hold-off after waking is not reported to the user as something
+  # they did by hand.
+  mkdir -p "$SWM_RUN"
+  local mins src=${2:-manual}
+  mins=$(swm_int "${1:-0}" 0)
+  if [[ $mins -gt 0 ]]; then echo "$(( $(swm_now) + mins*60 )) $src" >"$SWM_RUN/inhibit"
+  else echo "0 $src" >"$SWM_RUN/inhibit"; fi
+}
+swm_inhibit_release() { rm -f "$SWM_RUN/inhibit"; }
+
+swm_gate_inhibit() {
+  local f="$SWM_RUN/inhibit" line exp src mins
+  [[ -f $f ]] || return 0
+  line=$(head -1 "$f" 2>/dev/null)
+  exp=${line%% *}; src=${line#* }
+  [[ $src == "$line" ]] && src=manual   # a bare epoch, as a user script would write
+  if [[ $exp =~ ^[0-9]+$ ]] && [[ $exp -gt 0 ]]; then
+    if [[ $(swm_now) -ge $exp ]]; then
+      [[ ${SWM_OBSERVE:-0} == 1 ]] || rm -f "$f"
+      return 0
+    fi
+    mins=$(( (exp - $(swm_now) + 59) / 60 ))
+    if [[ $src == wake ]]; then
+      echo "settling after waking - $mins min left of the hold-off"
+    else
+      echo "sleep inhibited ($mins min remaining)"
+    fi
+    return 1
+  fi
+  if [[ $src == wake ]]; then echo "settling after waking"; else echo "sleep inhibited (until released)"; fi
+  return 1
+}
+
+swm_gate_parity() {
+  local r
+  r=$(grep -m1 '^mdResync=' "$SWM_PROC/mdstat" 2>/dev/null); r=${r#mdResync=}
+  if [[ $r =~ ^[0-9]+$ ]] && [[ $r -gt 0 ]]; then
+    echo "parity operation in progress"; return 1
+  fi
+  return 0
+}
+
+swm_gate_pools() (
+  # A ZFS pool that cannot take writes makes suspending lethal rather than
+  # merely pointless. The kernel's first act on the way down is sync(); a
+  # SUSPENDED pool holds every I/O until its device returns, so the daemon
+  # wedges unkillably inside the write to /sys/power/state and nothing short
+  # of resolving the pool - or the reset button - gets the machine back.
+  # Check imported pools even when their devices are no longer attached.
+  #
+  # DEGRADED deliberately does not block: a degraded pool still works, and
+  # keeping a server awake because one mirror leg is missing helps nobody.
+  command -v zpool >/dev/null 2>&1 || return 0
+  # Each evaluation owns its output, including concurrent final hard checks.
+  local f
+  f=$(mktemp "${TMPDIR:-/tmp}/sleepwake-pools.XXXXXX") || {
+    echo "cannot check storage pools - temporary file unavailable"; return 1;
+  }
+  trap 'rm -f "$f"' EXIT
+  # Bounded, same pattern as the docker calls: zpool answers from kernel state
+  # in milliseconds, but a wedged userland must not stall the whole cycle.
+  zpool status -x >"$f" 2>/dev/null &
+  local pid=$! t=8
+  while kill -0 "$pid" 2>/dev/null && [[ $t -gt 0 ]]; do sleep 1; t=$((t-1)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    echo "storage pools are not answering - sleeping now could hang the server"
+    return 1
+  fi
+  wait "$pid" 2>/dev/null
+  local bad
+  bad=$(awk '/^[[:space:]]*pool:/{p=$2} /state:[[:space:]]*(SUSPENDED|UNAVAIL)/{print p; exit}' "$f")
+  [[ -n $bad ]] || return 0
+  echo "pool $bad cannot take writes - sleeping now would hang the whole server"
+  return 1
+)
+
+swm_gate_mover() {
+  [[ $swm_checkMover == yes ]] || return 0
+  if pgrep -c -f "/usr/local/sbin/mover" >/dev/null 2>&1; then
+    echo "mover is running"; return 1
+  fi
+  return 0
+}
+
+swm_process_matches() { local n; n=$(pgrep -c -f "$1" 2>/dev/null); echo "${n:-0}"; }
+
+swm_gate_process() {
+  local p
+  swm_split "$swm_processList"
+  for p in "${SWM_SPLIT[@]}"; do
+    p=${p# }; p=${p% }
+    [[ -n $p ]] || continue
+    pgrep -c -f "$p" >/dev/null 2>&1; local prc=$?
+    if [[ $prc -eq 2 ]]; then
+      # pgrep could not use this pattern at all. Treating that as "not running"
+      # would silently ignore a process the user asked to watch.
+      swm_log_once "proc-bad-pattern.logged" "cannot search for process '$p' - check the pattern"
+      echo "cannot check for '$p' (not a valid search pattern)"; return 1
+    elif [[ $prc -eq 0 ]]; then
+      echo "process '$p' is running"; return 1
+    fi
+  done
+  return 0
+}
+
+swm_running_vms() { virsh list --name 2>/dev/null | sed '/^$/d'; }
+
+swm_vm_policy() {
+  # Match on the LAST "=": the save path strips "=" from VM names, but a
+  # hand-edited cfg can still contain one, and the policy itself never does.
+  local e
+  swm_split "$swm_vmPolicies"
+  for e in "${SWM_SPLIT[@]}"; do
+    [[ ${e%=*} == "$1" ]] && { echo "${e##*=}"; return 0; }
+  done
+  if virsh dumpxml "$1" 2>/dev/null | grep -q '<hostdev'; then echo block; else echo pause; fi
+}
+
+swm_gate_vms() {
+  [[ $swm_vmMode == ignore ]] && return 0
+  local vm pol
+  while read -r vm; do
+    [[ -n $vm ]] || continue
+    if [[ $swm_vmMode == block ]]; then echo "VM '$vm' is running"; return 1; fi
+    pol=$(swm_vm_policy "$vm")
+    [[ $pol == block ]] && { echo "VM '$vm' is running (policy: block sleep)"; return 1; }
+  done <<EOF
+$(swm_running_vms)
+EOF
+  return 0
+}
+
+swm_vms_prepare() {
+  mkdir -p "$SWM_RUN"; : >"$SWM_RUN/vms.paused"; : >"$SWM_RUN/vms.stopped"
+  [[ $swm_vmMode == policy ]] || return 0
+  local vm pol t
+  while read -r vm; do
+    [[ -n $vm ]] || continue
+    pol=$(swm_vm_policy "$vm")
+    # Before a power-off a paused VM is a VM that cannot answer the shutdown
+    # signal, so it would be killed. Stop it cleanly instead; libvirt's
+    # autostart brings it back at boot.
+    [[ $pol == pause && ${SWM_EXEC_ACTION:-sleep} == shutdown ]] && pol=shutdown
+    case $pol in
+      pause)
+        virsh suspend "$vm" >/dev/null 2>&1 && echo "$vm" >>"$SWM_RUN/vms.paused" ;;
+      shutdown)
+        virsh shutdown "$vm" >/dev/null 2>&1; echo "$vm" >>"$SWM_RUN/vms.stopped"
+        t=90
+        until [[ "$(virsh domstate "$vm" 2>/dev/null)" == "shut off" || $t -le 0 ]]; do sleep 1; t=$((t-1)); done
+        if [[ $t -le 0 ]]; then swm_log "VM $vm did not shut down"; return 1; fi ;;
+    esac
+  done <<EOF
+$(swm_running_vms)
+EOF
+  return 0
+}
+
+swm_vms_restore() {
+  local vm
+  while read -r vm; do
+    [[ -n $vm ]] || continue
+    virsh resume "$vm" >/dev/null 2>&1
+    virsh qemu-agent-command "$vm" '{"execute":"guest-set-time"}' >/dev/null 2>&1
+  done <"$SWM_RUN/vms.paused" 2>/dev/null
+  while read -r vm; do
+    [[ -n $vm ]] || continue
+    virsh start "$vm" >/dev/null 2>&1
+  done <"$SWM_RUN/vms.stopped" 2>/dev/null
+  : >"$SWM_RUN/vms.paused"; : >"$SWM_RUN/vms.stopped"
+}
+
+# Count active playback sessions on a media server. Prints an integer, or ERR
+# if the server can't be reached / gave an unusable reply. Used by both the
+# media gate and the `media-test` CLI so there is one implementation.
+swm_media_count() {
+  local type=$1 url=${2%/} tok=$3 body n
+  [[ -n $url ]] || { echo ERR; return; }
+  case $type in
+    plex)
+      body=$(curl -sk -m 5 -H "Accept: application/xml" -- "$url/status/sessions?X-Plex-Token=$tok" 2>/dev/null) || { echo ERR; return; }
+      # /status/sessions lists only active playback sessions
+      n=$(printf '%s' "$body" | grep -o 'MediaContainer size="[0-9]\+"' | grep -o '[0-9]\+' | head -1)
+      [[ $n =~ ^[0-9]+$ ]] && echo "$n" || echo ERR ;;
+    emby|jellyfin)
+      body=$(curl -sk -m 5 -H "X-Emby-Token: $tok" -- "$url/Sessions?api_key=$tok" 2>/dev/null) || { echo ERR; return; }
+      case $body in
+        \[*) : ;;               # a JSON array is the expected reply
+        *) echo ERR; return ;;
+      esac
+      # only sessions that are actually playing carry a NowPlayingItem
+      n=$(printf '%s' "$body" | grep -o '"NowPlayingItem"' | wc -l)
+      echo "$((n))" ;;
+    *) echo ERR ;;
+  esac
+}
+
+swm_gate_media() {
+  # An unreachable media server does not block sleep: a stopped Plex container
+  # would otherwise keep the server awake indefinitely, which is a worse
+  # failure than sleeping through a stream nobody could have been watching
+  # (the server being down means nothing is playing from it). It is logged
+  # once per outage rather than every cycle, and the marker clears when the
+  # server answers again so a later outage is logged too.
+  local n
+  if [[ $swm_plexEnable == yes && -n $swm_plexUrl ]]; then
+    n=$(swm_media_count plex "$swm_plexUrl" "$swm_plexToken")
+    if [[ $n =~ ^[0-9]+$ && $n -gt 0 ]]; then echo "Plex: $n active stream(s)"; return 1; fi
+    if [[ $n == ERR ]]; then swm_log_once media-plex.logged "media: Plex unreachable ($swm_plexUrl)"
+    elif [[ ${SWM_OBSERVE:-0} != 1 ]]; then rm -f "$SWM_RUN/media-plex.logged"; fi
+  fi
+  if [[ $swm_embyEnable == yes && -n $swm_embyUrl ]]; then
+    n=$(swm_media_count emby "$swm_embyUrl" "$swm_embyKey")
+    if [[ $n =~ ^[0-9]+$ && $n -gt 0 ]]; then echo "Emby: $n active stream(s)"; return 1; fi
+    if [[ $n == ERR ]]; then swm_log_once media-emby.logged "media: Emby unreachable ($swm_embyUrl)"
+    elif [[ ${SWM_OBSERVE:-0} != 1 ]]; then rm -f "$SWM_RUN/media-emby.logged"; fi
+  fi
+  if [[ $swm_jellyfinEnable == yes && -n $swm_jellyfinUrl ]]; then
+    n=$(swm_media_count jellyfin "$swm_jellyfinUrl" "$swm_jellyfinKey")
+    if [[ $n =~ ^[0-9]+$ && $n -gt 0 ]]; then echo "Jellyfin: $n active stream(s)"; return 1; fi
+    if [[ $n == ERR ]]; then swm_log_once media-jellyfin.logged "media: Jellyfin unreachable ($swm_jellyfinUrl)"
+    elif [[ ${SWM_OBSERVE:-0} != 1 ]]; then rm -f "$SWM_RUN/media-jellyfin.logged"; fi
+  fi
+  return 0
+}
+
+swm_by_id_lookup() { # $1 = device -> basename of its /dev/disk/by-id entry, if any
+  # bash 3.2 (macOS, where tests run) fails to parse a case/esac block written
+  # directly inside a $(...) substitution, so this loop lives in its own
+  # function and is only ever invoked as one - never inlined into a $(...).
+  local dev=$1 p
+  for p in "$SWM_BY_ID"/*; do
+    [[ -e $p || -L $p ]] || continue
+    case $(basename "$p") in *-part*|wwn-*|nvme-eui*|dm-*|md-*|lvm-*) continue ;; esac
+    [[ $(basename "$(readlink "$p")") == "$dev" ]] && { basename "$p"; return; }
+  done
+}
+
+swm_disk_label() { # $1 = device -> the name the user knows it by
+  # People think in disk1/parity/pool names, not sdc. disks.ini has the
+  # mapping; a pool member reports its pool rather than its own member name.
+  local dev=$1 line ty na base
+  line=$(awk -F'"' -v want="$dev" '
+    /^name=/{n=$2} /^device=/{d=$2}
+    /^type=/{ if (d != "" && d==want) { print $2 "|" n; exit } n=""; d="" }' "$SWM_DISKS_INI" 2>/dev/null)
+  if [[ -z $line ]]; then
+    local id
+    id=$(swm_by_id_lookup "$dev")
+    id=${id#ata-}; id=${id#usb-}; id=${id#scsi-}; id=${id#ide-}; id=${id#nvme-}
+    [[ -n $id ]] && echo "unassigned disk $dev ($id)" || echo "$dev"
+    return
+  fi
+  ty=${line%%|*}; na=${line#*|}
+  case $ty in
+    Parity) echo "parity" ;;
+    Data)   echo "$na" ;;
+    Cache)  base=$na
+            while [[ $base == *[0-9] ]]; do base=${base%[0-9]}; done
+            # an all-digit pool name strips to nothing: keep the name itself,
+            # matching swm_array_devices
+            [[ -z $base ]] && base=$na
+            echo "pool $base" ;;
+    *)      echo "$dev" ;;
+  esac
+}
+
+swm_array_devices() {
+  local t nm dev base
+  awk -F'"' '/^name=/{n=$2} /^device=/{d=$2} /^type=/{if (d != "") print $2 "=" n "=" d; n=""; d=""}' "$SWM_DISKS_INI" 2>/dev/null |
+  while IFS='=' read -r t nm dev; do
+    case $t in
+      Parity|Data)
+        # "some" watches the array apart from named slots. Keyed by slot and not
+        # by serial on purpose: replacing a failed disk rebuilds the same data
+        # onto the same slot, so an exclusion made because of what lives there
+        # has to survive the swap. A serial key would quietly evaporate on a
+        # rebuild, sleep would stop working, and nothing on screen would say
+        # why. Quoted on the right of ==, or a slot name would be taken as a
+        # glob pattern rather than a literal.
+        case $swm_checkArray in
+          yes)  echo "$dev" ;;
+          some) [[ ",$swm_arrayExclude," == *",$nm,"* ]] || echo "$dev" ;;
+        esac ;;
+      Cache)
+        [[ -n $swm_checkPoolList ]] || continue
+        base=$nm
+        while [[ $base == *[0-9] ]]; do base=${base%[0-9]}; done
+        # an all-digit pool name strips to nothing: keep the name itself, the
+        # same fallback the settings page uses when it groups pools
+        [[ -z $base ]] && base=$nm
+        if [[ $swm_checkPoolList == all || ",$swm_checkPoolList," == *",$base,"* ]]; then echo "$dev"; fi ;;
+    esac
+  done
+  swm_split "$swm_extraDisks"
+  for dev in "${SWM_SPLIT[@]}"; do [[ -n $dev ]] && echo "$dev"; done
+}
+
+swm_spindown_enabled() { # $1 = device; rc 0 when Unraid parks this disk
+  # Spin state only tells us anything if the disk is actually configured to
+  # spin down; otherwise a permanently spinning disk would block sleep forever.
+  local dev=$1 d g
+  d=$(awk -F'"' -v dev="$dev" '/^device=/{cur=$2} /^spindownDelay=/{if (cur==dev) {print $2; exit}}' "$SWM_DISKS_INI" 2>/dev/null)
+  [[ $d =~ ^[0-9]+$ && $d -ne 0 ]] && return 0
+  [[ $d == 0 ]] && return 1
+  # -1 or absent: fall back to the global default
+  # /boot is FAT and these files often carry CRLF, so strip quotes and CR
+  g=$(grep -m1 '^spindownDelay=' "$SWM_DISK_CFG" 2>/dev/null | tr -d '\r"'); g=${g#*=}
+  [[ $g =~ ^[0-9]+$ && $g -ne 0 ]]
+}
+
+swm_act_disks() {
+  local devs
+  devs=$(swm_array_devices)
+  [[ -n $devs ]] || return 0
+  local dev cur prev new="$SWM_RUN/diskstats.new" prevf="$SWM_RUN/diskstats.prev" hit="" unknown=""
+  [[ ${SWM_OBSERVE:-0} == 1 ]] || : >"$new"
+  while read -r dev; do
+    [[ -n $dev ]] || continue
+    if [[ -z $hit && $swm_monitorMode != counters ]]; then
+      # sdspin (Unraid /usr/local/sbin/sdspin) signals spin state via exit
+      # code only, never stdout: rc=0 spun up, rc=2 spun down (standby),
+      # rc=1 device doesn't support standby (treated as unknown/no hit).
+      sdspin "/dev/$dev" >/dev/null 2>&1
+      # rc 0 = spinning, 2 = parked, anything else = no spin state to report
+      # (SSD/NVMe or unsupported), in which case spin tells us nothing.
+      if [[ $? -eq 0 ]] && swm_spindown_enabled "$dev"; then
+        hit="$(swm_disk_label "$dev") is active"
+        swm_log "disk $dev still spinning"
+      fi
+    fi
+    if [[ $swm_monitorMode != status ]]; then
+      cur=$(awk -v d="$dev" '$3==d {print $6+$10}' "$SWM_PROC/diskstats" 2>/dev/null)
+      [[ ${SWM_OBSERVE:-0} == 1 ]] || echo "$dev=$cur" >>"$new"
+      if [[ -z $hit ]]; then
+        prev=$(grep -m1 "^$dev=" "$prevf" 2>/dev/null); prev=${prev#*=}
+        if [[ ${SWM_OBSERVE:-0} == 1 && ( ! $prev =~ ^[0-9]+$ || ! $cur =~ ^[0-9]+$ ) ]]; then
+          unknown="cannot check disk activity - no usable counter history for $(swm_disk_label "$dev")"
+          continue
+        fi
+        if [[ -n $prev && -n $cur && $prev != "$cur" ]]; then
+          hit="$(swm_disk_label "$dev") is active"
+          swm_log "disk $dev read/write activity"
+        fi
+      fi
+    fi
+  done <<EOF
+$devs
+EOF
+  [[ ${SWM_OBSERVE:-0} == 1 ]] || mv -f "$new" "$prevf"
+  [[ -n $hit ]] && { echo "$hit"; return 1; }
+  [[ -n $unknown ]] && { echo "$unknown"; return 1; }
+  return 0
+}
+
+swm_us_dir() { echo "${SWM_USER_SCRIPTS:-/boot/config/plugins/user.scripts/scripts}"; }
+
+swm_us_installed() { # rc 0 when the User Scripts plugin is present
+  [[ -e ${SWM_USER_SCRIPTS_PLG:-/boot/config/plugins/user.scripts.plg} ]] || [[ -d $(swm_us_dir) ]]
+}
+
+swm_us_list() {
+  # tab-separated: folder, friendly name. The folder is the identity - it is
+  # the path - while "name" is a label the user can change at will, so the
+  # config stores the folder and the UI shows the name. Folder names routinely
+  # contain spaces, hence -print0 throughout.
+  local d p b n
+  d=$(swm_us_dir)
+  [[ -d $d ]] || return 0
+  while IFS= read -r -d '' p; do
+    b=$(basename "$p")
+    case $b in ._*) continue ;; esac   # AppleDouble litter from editing over SMB
+    [[ -f $p/script ]] || continue
+    n=""
+    # the redirect itself fails noisily if the file is absent, before tr gets a
+    # chance to swallow anything
+    [[ -f $p/name ]] && n=$(tr -d '\r' <"$p/name" | head -1)
+    [[ -n $n ]] || n=$b
+    printf '%s\t%s\n' "$b" "$n"
+  done < <(find "$d" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null | sort -z)
+}
+
+swm_us_prepare() { # $1 = folder -> prints a runnable path, rc 1 if unusable
+  # Exactly what the User Scripts plugin does, and for the same reasons: the
+  # file on /boot is not executable because FAT cannot store the bit, /boot
+  # files routinely carry CRLF, and a script may declare its own interpreter -
+  # it may be written in PHP or another language. So copy to tmpfs, strip
+  # CR, add a shebang ONLY if there is not one already, and make it executable.
+  local folder=$1 src dst body
+  # The folder comes back percent-decoded from the config, so a crafted entry
+  # could contain a path separator and reach outside the User Scripts folder,
+  # both when reading and when writing the staged copy. A script folder is a
+  # single name, never a path.
+  case $folder in
+    */*|..|.|"") return 1 ;;
+  esac
+  src="$(swm_us_dir)/$folder/script"
+  [[ -f $src ]] || return 1
+  dst="$SWM_EXEC/userscripts/$folder"
+  mkdir -p "$(dirname "$dst")" || return 1
+  body=$(tr -d '\r' <"$src")
+  if [[ $body == '#!'* ]]; then printf '%s\n' "$body" >"$dst"
+  else printf '#!/bin/bash\n%s\n' "$body" >"$dst"; fi
+  chmod 755 "$dst" || return 1
+  echo "$dst"
+}
+
+swm_us_decode_list() { # $1 = csv of percent-encoded folders -> one per line
+  # Folder names may contain a comma, which would otherwise split one entry in
+  # two and silently run the wrong script (or none).
+  local e
+  swm_split "$1"
+  for e in "${SWM_SPLIT[@]}"; do
+    [[ -n $e ]] || continue
+    swm_urldecode "$e"
+  done
+}
+
+swm_us_run_list() { # $1 = csv of folders; runs them in order, rc of the first failure
+  local folder path rc=0
+  while IFS= read -r folder; do
+    [[ -n $folder ]] || continue
+    printf '%s' "$folder" >"$SWM_RUN/prep.current"
+    if ! path=$(swm_us_prepare "$folder"); then
+      # picked from a list, then deleted in User Scripts afterwards - report it
+      # rather than quietly doing nothing, which looks identical to success
+      printf '%s' "$folder" >"$SWM_RUN/prep.missing"
+      rc=127; break
+    fi
+    "$path" >/dev/null 2>&1 || { rc=$?; printf '%s' "$folder" >"$SWM_RUN/prep.failed"; break; }
+  done <<EOF
+$(swm_us_decode_list "$1")
+EOF
+  rm -f "$SWM_RUN/prep.current"
+  return $rc
+}
+
+swm_us_start() { # $1 = csv of folders; launches the runner and returns at once
+  # The whole point of running these in the background: a backup script can
+  # legitimately take an hour, and blocking the cycle for an hour would freeze
+  # the status page AND stop the daemon noticing that someone started using the
+  # server again - it would then suspend a machine in active use.
+  mkdir -p "$SWM_RUN"
+  rm -f "$SWM_RUN/prep.rc" "$SWM_RUN/prep.failed" "$SWM_RUN/prep.missing" "$SWM_RUN/prep.warned"
+  swm_now >"$SWM_RUN/prep.started"
+  # stderr suppressed for the same reason: when a script is killed on abandon,
+  # the runner's own shell would otherwise announce "Terminated" into the syslog
+  ( swm_us_run_list "$1"; echo $? >"$SWM_RUN/prep.rc" ) 2>/dev/null &
+  echo $! >"$SWM_RUN/prep.pid"
+}
+
+swm_us_running() { # rc 0 while the background runner is still going
+  local pid
+  pid=$(head -1 "$SWM_RUN/prep.pid" 2>/dev/null)
+  [[ -n $pid ]] || return 1
+  [[ -f $SWM_RUN/prep.rc ]] && return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+swm_us_abandon() { # stop the runner and everything it started
+  # bash announces every killed background job on stderr ("Terminated"), which
+  # would end up in the syslog on a perfectly normal abandon
+  { swm_us_abandon_inner; } 2>/dev/null
+}
+
+swm_us_abandon_inner() {
+  local pid
+  pid=$(head -1 "$SWM_RUN/prep.pid" 2>/dev/null)
+  if [[ -n $pid ]]; then
+    # the runner's children are the actual user scripts: killing only the
+    # runner would orphan a backup rather than stop it
+    pkill -TERM -P "$pid" 2>/dev/null
+    kill -TERM "$pid" 2>/dev/null
+    sleep 1
+    pkill -KILL -P "$pid" 2>/dev/null
+    kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null || true
+  fi
+  rm -f "$SWM_RUN"/prep.pid "$SWM_RUN"/prep.rc "$SWM_RUN"/prep.current         "$SWM_RUN"/prep.started "$SWM_RUN"/prep.warned
+}
+
+swm_us_elapsed() { # minutes since the runner started
+  local st
+  st=$(head -1 "$SWM_RUN/prep.started" 2>/dev/null)
+  [[ $st =~ ^[0-9]+$ ]] || { echo 0; return; }
+  echo $(( ($(swm_now) - st) / 60 ))
+}
+
+swm_neighbours() {
+  # The kernel's own ARP table - free, no probing. Neighbours learned on
+  # docker/libvirt/VPN interfaces are the host's own plumbing, not devices on
+  # the user's network. Filtering by INTERFACE rather than by subnet matters:
+  # a macvlan docker network declares the real LAN subnet, so subnet matching
+  # would hide every genuine device, and a user whose LAN really is 172.16/12
+  # keeps theirs because they arrive on br0 or bond0.
+  ip -4 neigh show 2>/dev/null | awk '
+    $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ &&
+    $0 ~ /lladdr/ && $0 !~ /FAILED|INCOMPLETE/ {
+      for (i = 1; i <= NF; i++) if ($i == "dev") dev = $(i+1)
+      for (i = 1; i <= NF; i++) if ($i == "lladdr") mac = toupper($(i+1))
+      if (dev ~ /^(docker|br-[0-9a-f]{12}|virbr|veth|vnet|wg[0-9]|tailscale|lo)/) next
+      if (seen[mac]++) next
+      print $1 "\t" mac "\t" dev
+    }'
+}
+
+swm_resolve_name() { # $1 = ip -> a short name, or nothing
+  # Reverse DNS first: it costs milliseconds and names everything when the
+  # router registers its DHCP leases. Only if that draws a blank are the two
+  # slow sources tried, and those run against each other rather than in turn,
+  # so a device answering neither costs one timeout and not two.
+  local ip=$1 n d
+  n=$(getent hosts "$ip" 2>/dev/null | awk '{print $2; exit}')
+  if [[ -z $n ]]; then
+    d=$(mktemp -d "${TMPDIR:-/tmp}/swmname.XXXXXX") || return 0
+    ( avahi-resolve -a "$ip" 2>/dev/null | awk '{print $2; exit}' >"$d/mdns" ) &
+    local pm=$!
+    ( nmblookup -A "$ip" 2>/dev/null | awk '/<00>/ && !/GROUP/ {print $1; exit}' >"$d/nb" ) &
+    local pn=$!
+    local waited=0
+    while [[ $waited -lt $SWM_NAME_TIMEOUT ]]; do
+      [[ -s $d/mdns || -s $d/nb ]] && break
+      sleep 1; waited=$((waited + 1))
+    done
+    # By PID, not %1/%2. Job specs do not exist in a non-interactive shell, so
+    # the kill would do nothing and the wait below would sit through
+    # nmblookup's own retry timeout for every device that never answers.
+    kill "$pm" "$pn" 2>/dev/null
+    wait "$pm" "$pn" 2>/dev/null
+    n=$(head -1 "$d/mdns" 2>/dev/null); [[ -n $n ]] || n=$(head -1 "$d/nb" 2>/dev/null)
+    rm -rf "$d"
+  fi
+  n=${n%%.*}                      # strip the domain: printer.local -> printer
+  n=${n//[^A-Za-z0-9._-]/}        # it reaches a web page; keep it boring
+  echo "$n"
+}
+
+swm_neighbours_json() { # $1 = "names" to resolve names too
+  local want=$1 cache="$SWM_RUN/names.cache" now line ip mac dev name out="" age
+  now=$(swm_now)
+  mkdir -p "$SWM_RUN"
+
+  if [[ $want == names ]]; then
+    # Resolve every unnamed address at once rather than one after another, so
+    # the whole sweep costs one timeout and not one per device.
+    local tmp; tmp=$(mktemp -d "${TMPDIR:-/tmp}/swmscan.XXXXXX") || return 1
+    while IFS=$'\t' read -r ip mac dev; do
+      [[ -n $ip ]] || continue
+      name=$(awk -F'\t' -v i="$ip" -v n="$now" -v t="$SWM_NAME_TTL" \
+             '$1==i && n-$3 < t {print $2; exit}' "$cache" 2>/dev/null)
+      if [[ -n $name ]]; then printf '%s\n' "$name" >"$tmp/$ip"
+      else ( swm_resolve_name "$ip" >"$tmp/$ip" ) & fi
+    done <<EOF
+$(swm_neighbours)
+EOF
+    wait
+    : >"$cache.tmp"
+    for f in "$tmp"/*; do
+      [[ -e $f ]] || continue
+      name=$(head -1 "$f")
+      # "-" records "nothing answered": without it every unknown device pays the
+      # full timeout again on the next scan, and the cache buys nothing
+      [[ -n $name ]] || name='-'
+      printf '%s\t%s\t%s\n' "$(basename "$f")" "$name" "$now" >>"$cache.tmp"
+    done
+    mv -f "$cache.tmp" "$cache"
+    rm -rf "$tmp"
+  fi
+
+  while IFS=$'\t' read -r ip mac dev; do
+    [[ -n $ip ]] || continue
+    name=""
+    if [[ $want == names ]]; then
+      name=$(awk -F'\t' -v i="$ip" '$1==i {print $2; exit}' "$cache" 2>/dev/null)
+      [[ $name == '-' ]] && name=""
+    fi
+    out+="{\"ip\":\"$(swm_json_escape "$ip")\",\"mac\":\"$(swm_json_escape "$mac")\",\"name\":\"$(swm_json_escape "$name")\"},"
+  done <<EOF
+$(swm_neighbours)
+EOF
+  echo "{\"neighbours\":[${out%,}]}"
+}
+
+swm_default_nic() {
+  # The lowest layer that still sees everything and survives the cable moving
+  # to the other port: a bond aggregates its slaves, so watching bond0 covers
+  # both. Anything above it (br0, VLANs) is a subset - on a box with macvlan
+  # docker networks br0 misses their traffic entirely.
+  local n
+  for n in "$SWM_SYS/class/net"/bond*; do
+    [[ -d $n/bonding ]] && { basename "$n"; return; }
+  done
+  for n in "$SWM_SYS/class/net"/eth*; do
+    [[ -e $n ]] && { basename "$n"; return; }
+  done
+  echo eth0
+}
+
+swm_net_bytes() { awk -v i="$swm_netInterface:" '$1==i {print $2+$10}' "$SWM_PROC/net/dev" 2>/dev/null; }
+
+swm_act_network() {
+  [[ -n $swm_netInterface ]] || return 0
+  local cur prev prev_t kbs
+  cur=$(swm_net_bytes)
+  if [[ -z $cur ]]; then
+    [[ ${SWM_OBSERVE:-0} == 1 ]] || rm -f "$SWM_RUN/net.kbs"
+    # A vanished interface only matters when the check is switched on. A docker
+    # bridge is named after a network id that changes when the stack is
+    # recreated, so a saved selection really can disappear. Reading that as "no
+    # traffic" would let the server sleep through a transfer, so fail closed.
+    [[ -n $swm_netThresholdKB ]] || return 0
+    swm_log_once "net-missing-$swm_netInterface.logged" "network interface $swm_netInterface no longer exists - cannot check traffic"
+    echo "cannot check traffic - interface $swm_netInterface no longer exists"
+    return 1
+  fi
+  [[ ${SWM_OBSERVE:-0} == 1 ]] || rm -f "$SWM_RUN/net-missing-$swm_netInterface.logged"
+  # Averaged over about three minutes rather than measured over one.
+  #
+  # A single minute is too short a basis for a decision that takes thirty. An
+  # idle server's traffic is spiky, so one busy minute among quiet ones looks
+  # identical to sustained work and throws away the whole countdown. Averaging
+  # dilutes a small blip to nothing while leaving a real transfer, which runs
+  # hundreds of times above any sensible limit, still far over it. Counting
+  # events instead - "twice in a row", "one free pass" - cannot tell those
+  # apart, because it weighs how often rather than how much.
+  #
+  # The span is measured, not assumed to be 180 seconds, so a late or missed
+  # cycle gives an accurate figure instead of a distorted one. Byte counters
+  # only ever climb, so this is an exact average and not an approximation.
+  local h="$SWM_RUN/net.hist" span
+  if [[ ${SWM_OBSERVE:-0} == 1 ]]; then
+    # The hypothetical next sample uses the last three daemon samples, without
+    # consuming any of them. Repeated diagnostics cannot shorten this window.
+    read -r prev_t prev < <(tail -3 "$h" 2>/dev/null)
+    if [[ ! $prev_t =~ ^[0-9]+$ || ! $prev =~ ^[0-9]+$ || ! $cur =~ ^[0-9]+$ ]] ||
+       [[ $(( $(swm_now) - prev_t )) -lt 30 || $cur -lt $prev ]]; then
+      [[ -n $swm_netThresholdKB ]] || return 0
+      echo "cannot check traffic - insufficient or reset counter history"; return 1
+    fi
+  else
+    printf '%s %s\n' "$(swm_now)" "$cur" >>"$h"
+    tail -4 "$h" >"$h.tmp" 2>/dev/null && mv -f "$h.tmp" "$h"
+    read -r prev_t prev <"$h"
+  fi
+  span=$(( $(swm_now) - prev_t ))
+  # Too little history yet (the first cycles after a start), or the counter went
+  # backwards because the interface was recreated.
+  [[ -n $prev && $span -ge 30 && $cur -ge $prev ]] || {
+    [[ ${SWM_OBSERVE:-0} == 1 ]] || rm -f "$SWM_RUN/net.kbs"
+    return 0
+  }
+  kbs=$(( (cur - prev) / span / 1024 ))
+  # Measured whether or not the check is on. Someone who switched it off because
+  # the server never slept still needs to see what this machine actually does.
+  [[ ${SWM_OBSERVE:-0} == 1 ]] || echo "$kbs" >"$SWM_RUN/net.kbs"
+  [[ -n $swm_netThresholdKB ]] || return 0
+  if [[ $kbs -gt $swm_netThresholdKB ]]; then
+    # Name the busiest container or VM if one stands out. "242 KB/s" says the
+    # server is busy; "242 KB/s, mostly paperless-ngx" says what to do about it.
+    local who; who=$(swm_attr_top)
+    echo "network ${kbs} KB/s on $swm_netInterface (limit $swm_netThresholdKB)${who:+ - mostly ${who%% *} (${who##* } KB/s)}"
+    return 1
+  fi
+  return 0
+}
+
+# The network floor is computed from the trace by swm_report_floor in
+# include/report.php, keeping the report and exported diagnostics consistent.
+
+swm_act_sessions() {
+  if [[ $swm_checkTTY == yes ]]; then
+    if [[ $(ps -e -o command,tty 2>/dev/null | grep '^-bash' | grep -c tty) -gt 0 ]]; then
+      echo "local console session active"; return 1
+    fi
+  fi
+  if [[ $swm_checkSSH == yes ]]; then
+    # A missing lsof must never read as "no sessions" - that would let the
+    # server sleep through an open remote session it simply couldn't see.
+    if ! command -v lsof >/dev/null 2>&1; then
+      swm_log_once lsof-missing.logged "lsof not found - cannot check for SSH/telnet sessions"
+      echo "could not check (tool missing)"; return 1
+    fi
+    local telnet ssh
+    telnet=$(grep -m1 '^PORTTELNET=' "$SWM_IDENT" 2>/dev/null); telnet=${telnet#*=\"}; telnet=${telnet%\"}
+    ssh=$(grep -m1 '^PORTSSH=' "$SWM_IDENT" 2>/dev/null); ssh=${ssh#*=\"}; ssh=${ssh%\"}
+    if [[ $(lsof -O -w -l -i -n -P 2>/dev/null | grep -E ":(${telnet:-23}|${ssh:-22})->" | grep -c 'ESTABLISHED') -gt 0 ]]; then
+      echo "remote SSH/telnet session active"; return 1
+    fi
+  fi
+  return 0
+}
+
+swm_smb_open_paths() {
+  # Absolute paths with an open SMB handle: the keys of smbstatus's JSON
+  # "open_files" object, and nothing nested inside them. Reads the document on
+  # stdin, prints one path per line.
+  #
+  # A character walk rather than a regex, because a share name or a file name
+  # may legally contain a quote, a brace or a colon, and any pattern loose
+  # enough to find the keys is loose enough to be fooled by one inside a name.
+  #
+  # Use the base awk tool rather than depend on an optional JSON package.
+  #
+  # The text form of smbstatus cannot be used for this at all - SharePath and
+  # Name are adjacent whitespace-separated columns and either may contain
+  # spaces, so there is no reliable way to tell where one ends.
+  awk '
+    {
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (instr) {
+          if (esc)       { esc = 0; buf = buf c; continue }
+          if (c == "\\") { esc = 1; buf = buf c; continue }
+          if (c == "\"") { instr = 0; last = buf; continue }
+          buf = buf c; continue
+        }
+        if (c == "\"") { instr = 1; buf = ""; continue }
+        if (c == "{" || c == "[") {
+          depth++
+          # 1 is the document, 2 the open_files map, 3 one entry, 4 its "opens"
+          # map, and 5 an individual open whose key is "<pid>/<fileid>".
+          if (depth == 2 && last == "open_files") inopen = 1
+          else if (depth == 3 && inopen) { path = unesc(last); pid = ""; inopens = 0 }
+          else if (depth == 4 && inopen && last == "opens") inopens = 1
+          else if (depth == 5 && inopens && pid == "" && path != "") {
+            pid = last; sub(/\/.*$/, "", pid)
+            printf "%s\t%s\n", path, pid
+          }
+          continue
+        }
+        if (c == "}" || c == "]") {
+          # An entry carrying no opens at all is still a file somebody has
+          # open as far as this check is concerned - report it with no pid
+          # rather than losing it.
+          if (depth == 3 && inopen && pid == "" && path != "") { printf "%s\t\n", path; path = "" }
+          if (depth == 2) inopen = 0
+          depth--
+          continue
+        }
+      }
+    }
+    function unesc(s,   o, j, ch) {
+      o = ""
+      for (j = 1; j <= length(s); j++) {
+        ch = substr(s, j, 1)
+        if (ch == "\\") { j++; ch = substr(s, j, 1)
+          if (ch == "n") ch = "\n"; else if (ch == "t") ch = "\t" }
+        o = o ch
+      }
+      return o
+    }'
+}
+
+swm_act_smb() {
+  [[ $swm_checkSMB == yes ]] || return 0
+  # A missing smbstatus must never read as "no open files" - that would let
+  # the server sleep through an open share it simply couldn't see.
+  if ! command -v smbstatus >/dev/null 2>&1; then
+    swm_log_once smbstatus-missing.logged "smbstatus not found - cannot check for open SMB files"
+    echo "could not check (tool missing)"; return 1
+  fi
+  local json p n=0 first=""
+  json=$(smbstatus -L --json 2>/dev/null)
+  if [[ $json != *open_files* ]]; then
+    # Without JSON support, conservatively count rows and explain that mounted
+    # shares count as open files in this fallback.
+    swm_log_once smb-nojson.logged "smbstatus has no JSON output - a mounted share will count as an open file"
+    n=$(swm_int "$(smbstatus -L 2>/dev/null | grep -c '^[0-9]')" 0)
+    [[ $n -gt 0 ]] && { echo "$n open SMB file(s)"; return 1; }
+    return 0
+  fi
+  # A mounted share is not a file in use. macOS keeps a handle on the mount
+  # root for as long as the share is mounted, and another for every folder open
+  # in a Finder window; Windows Explorer holds one on the folder on screen.
+  local firstpid=""
+  while IFS=$'\t' read -r p pid; do
+    [[ -n $p ]] || continue
+    # A directory is somebody looking; a file is somebody using. A path that
+    # cannot be stat'ed is counted rather than dismissed - the entire point of
+    # this check is not sleeping through a file somebody has open.
+    [[ -d $p ]] && continue
+    n=$((n + 1))
+    [[ -n $first ]] || { first=$p; firstpid=$pid; }
+  done <<EOF
+$(printf '%s' "$json" | swm_smb_open_paths)
+EOF
+  if [[ $n -gt 0 ]]; then
+    # Name a blocking file and its client so the user can identify the activity.
+    local who; who=$(swm_smb_client "$firstpid")
+    if [[ $n -eq 1 ]]; then echo "1 open SMB file - $(basename "$first")${who:+ ($who)}"
+    else echo "$n open SMB files - including $(basename "$first")${who:+ ($who)}"; fi
+    return 1
+  fi
+  return 0
+}
+
+swm_smb_client() { # $1 = smbd pid -> "user on machine", or nothing
+  # Only ever a label, never part of a decision, so the text form is fine here
+  # even though it is not safe for the file list: the first four columns are
+  # single tokens, and a wrong label costs nothing where a wrong file count
+  # could cost a file.
+  local pid=$1 line user machine name
+  [[ $pid =~ ^[0-9]+$ ]] || return 0
+  line=$(smbstatus -p 2>/dev/null | awk -v p="$pid" '$1 == p {print $2 "\t" $4; exit}')
+  [[ -n $line ]] || return 0
+  user=${line%%$'\t'*}; machine=${line#*$'\t'}
+  [[ -n $machine ]] || return 0
+  # Upgrade an address to a name only if the neighbour panel already resolved
+  # one. Never resolve here: mDNS and NetBIOS can block for seconds, and this
+  # runs every minute.
+  name=$(awk -F'\t' -v i="$machine" '$1 == i {print $2; exit}' "$SWM_RUN/names.cache" 2>/dev/null)
+  [[ -n $name ]] && machine=$name
+  printf '%s on %s' "$user" "$machine"
+}
+
+swm_act_ping() {
+  local ip
+  swm_split "$swm_pingHosts"
+  for ip in "${SWM_SPLIT[@]}"; do
+    ip=${ip# }; ip=${ip% }
+    [[ -n $ip ]] || continue
+    if ping -c1 -W2 -n -q "$ip" >/dev/null 2>&1; then
+      echo "host $ip is responding"; return 1
+    fi
+  done
+  return 0
+}
+
+swm_phys_nics() {
+  # Walk a bridge or bond down to the real hardware underneath. A bridge's
+  # members include every running VM's tap interface, and setting wake-on-LAN
+  # or restarting auto-negotiation on those is meaningless - so anything
+  # obviously virtual is skipped. A bond's slaves are recursed into rather than
+  # printed, since a bond can sit under a bridge.
+  local root=${1:-$swm_netInterface} n
+  case $root in
+    vnet*|veth*|tap*|docker*|virbr*|shim-*|wg[0-9]*|tailscale*|lo) return 0 ;;
+  esac
+  if [[ -d $SWM_SYS/class/net/$root/brif ]]; then
+    for n in "$SWM_SYS/class/net/$root/brif"/*; do
+      [[ -e $n ]] && swm_phys_nics "$(basename "$n")"
+    done
+  elif [[ -f $SWM_SYS/class/net/$root/bonding/slaves ]]; then
+    for n in $(cat "$SWM_SYS/class/net/$root/bonding/slaves"); do swm_phys_nics "$n"; done
+  else
+    echo "$root"
+  fi
+}
+
+swm_wol_ports() {
+  # Every physical port that could carry a magic packet: the ones under the
+  # interface the activity checks watch, plus any other real network card. A
+  # server often moves its data over a fast card in a slot that cannot wake
+  # the board, with a separate onboard port, in no bridge at all, cabled just
+  # for wake-on-LAN. Looking only under the watched interface misses that port.
+  local n d seen=" "
+  for n in $(swm_phys_nics) $(for d in "$SWM_SYS"/class/net/*/device; do
+                                [[ -e $d ]] && basename "$(dirname "$d")"
+                              done); do
+    case $n in
+      vnet*|veth*|tap*|docker*|virbr*|shim-*|wg[0-9]*|tailscale*|lo) continue ;;
+    esac
+    case $seen in *" $n "*) continue ;; esac
+    seen+="$n "
+    echo "$n"
+  done
+}
+
+swm_port_cabled() { # $1 = port; rc 0 unless the port reports no link
+  # A port with no cable can never receive a packet. Where the kernel does not
+  # say either way, the port is given the benefit of the doubt.
+  local c o
+  c=$(cat "$SWM_SYS/class/net/$1/carrier" 2>/dev/null)
+  o=$(cat "$SWM_SYS/class/net/$1/operstate" 2>/dev/null)
+  [[ $c != 0 && $o != down ]]
+}
+
+swm_port_label() { # $1 = port -> "eth1 (aa:bb:cc:dd:ee:ff)", or just the name
+  local mac
+  mac=$(cat "$SWM_SYS/class/net/$1/address" 2>/dev/null)
+  if [[ -n $mac ]]; then echo "$1 ($mac)"; else echo "$1"; fi
+}
+
+swm_set_wol() {
+  [[ -n $swm_wolOptions ]] || return 0
+  local n
+  for n in $(swm_wol_ports); do
+    ethtool -s "$n" wol "$swm_wolOptions" 2>/dev/null
+  done
+}
+
+swm_magic_payload() {
+  local mac
+  mac=$(echo "$1" | tr -d ':-' | tr 'A-F' 'a-f')
+  [[ $mac =~ ^[0-9a-f]{12}$ ]] || return 1
+  local i hex="\xff\xff\xff\xff\xff\xff" machex=""
+  for ((i=0; i<12; i+=2)); do machex+="\\x${mac:$i:2}"; done
+  for ((i=0; i<16; i++)); do hex+="$machex"; done
+  printf "$hex"
+}
+
+swm_magic_packet() {
+  swm_magic_payload "$1" >/dev/udp/255.255.255.255/9 2>/dev/null
+}
+
+swm_wol_relay() {
+  local e mac lab
+  swm_split "$1"
+  for e in "${SWM_SPLIT[@]}"; do
+    [[ -n $e ]] || continue
+    mac=${e%%=*}; lab=${e#*=}; [[ $lab == "$e" ]] && lab=$mac
+    if ! swm_magic_payload "$mac" >/dev/null; then
+      swm_log "invalid WOL MAC: $mac"
+    elif swm_magic_packet "$mac"; then
+      swm_log "sent magic packet to $lab"
+    else
+      swm_log "magic packet send failed: $lab"
+    fi
+  done
+}
+
+swm_gpus() {
+  # One line per NVIDIA display device: <pci>\t<state>\t<name>. The driver
+  # binding is the authoritative answer to "whose card is this right now":
+  #
+  #   nvidia    the host owns it (containers, transcoding) - the wedge risk
+  #   vfio-pci  a VM side: reserved in vfio-pci.cfg, or held by a running VM.
+  #             On Unraid a card is often BOTH - containers normally, borrowed
+  #             by a VM sometimes - so vfio now does not mean vfio always.
+  #   none      no driver loaded, so there is nothing sleep could break
+  #
+  # Deliberately a statement about this moment, never about the machine's
+  # permanent character.
+  local d pci vendor class drv state name line cfg=${SWM_VFIO_CFG:-/boot/config/vfio-pci.cfg}
+  for d in "$SWM_SYS"/bus/pci/devices/*; do
+    [[ -e $d/vendor ]] || continue
+    vendor=$(cat "$d/vendor" 2>/dev/null)
+    [[ $vendor == 0x10de ]] || continue
+    class=$(cat "$d/class" 2>/dev/null)
+    # display controllers only: the card's own audio function sits at the same
+    # slot with class 0x0403 and must not be reported as a second GPU
+    [[ $class == 0x03* ]] || continue
+    pci=${d##*/}
+    drv=$(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null)
+    case $drv in
+      nvidia) state=host ;;
+      vfio-pci)
+        # in the cfg: reserved for passthrough at every boot. Not in it: a
+        # running VM has borrowed the card and will hand it back on shutdown.
+        if grep -q "$pci" "$cfg" 2>/dev/null; then state=vm; else state=vmnow; fi ;;
+      *) state=nodriver ;;
+    esac
+    # lspci names it like "GB202 [GeForce RTX 5090]" - the bracket is the name
+    # a person knows the card by
+    line=$(lspci -s "$pci" 2>/dev/null | head -1)
+    if [[ $line =~ \[([^]]+)\] ]]; then name=${BASH_REMATCH[1]}; else name="NVIDIA GPU"; fi
+    printf '%s\t%s\t%s\n' "$pci" "$state" "$name"
+  done
+}
+
+swm_run_user_script() {
+  [[ -x $1 ]] || return 0
+  "$1" >/dev/null 2>&1 &
+  local pid=$! t=${2:-120}
+  while kill -0 "$pid" 2>/dev/null && [[ $t -gt 0 ]]; do sleep 1; t=$((t-1)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 124
+  fi
+  wait "$pid"
+}
+
+swm_urldecode() {
+  # echo -e both interprets its argument as options (a decoded body that is
+  # exactly "-n"/"-e" vanishes) and can misfire on a "%" not followed by two
+  # hex digits (a stray literal "%" mid-script). printf -v never treats its
+  # data arguments as options, and the strict %XX pattern below leaves a
+  # bare "%" alone instead of feeding a bogus escape to %b.
+  local decoded
+  printf -v decoded '%b' "$(printf '%s' "$1" | sed -E 's/\+/ /g; s/%0[Dd]//g; s/%([0-9A-Fa-f]{2})/\\x\1/g')"
+  printf '%s' "$decoded"
+}
+
+swm_materialize_script() { # $1 = urlencoded content, $2 = output path; rc 0 and prints path if written, rc 1 if empty
+  [[ -n $1 ]] || return 1
+  mkdir -p "$(dirname "$2")"
+  printf '#!/bin/bash\n%s\n' "$(swm_urldecode "$1")" >"$2"
+  chmod 755 "$2"
+  echo "$2"
+}
+
+swm_notify() {
+  [[ -x $SWM_NOTIFY ]] && "$SWM_NOTIFY" -e "Sleep & Wake Manager" -s "$1" -d "$2" -i normal 2>/dev/null
+}
+
+swm_history() {
+  mkdir -p "$SWM_RUN"
+  echo "$(swm_now) $1" >>"$SWM_RUN/history.log"
+  tail -50 "$SWM_RUN/history.log" >"$SWM_RUN/history.tmp" && mv "$SWM_RUN/history.tmp" "$SWM_RUN/history.log"
+}
+
+swm_pre_sleep() { # $1 = sleep | shutdown
+  # Held as a local so every callee - the wake deadline, the VM preparation -
+  # sees which way the server is going, and nothing sees it afterwards.
+  local SWM_EXEC_ACTION=${1:-sleep}
+  local rc
+  if ! swm_vms_prepare; then swm_vms_restore; echo "virtual machines"; return 1; fi
+  if [[ $swm_gpuFix == yes ]]; then
+    "$SWM_SCRIPTS/gpu-presleep.sh"; rc=$?
+    if [[ $rc -ne 0 && $swm_gpuFailMode == cancel ]]; then
+      "$SWM_SCRIPTS/gpu-postwake.sh"; swm_vms_restore
+      echo "NVIDIA GPU teardown"; return 1
+    fi
+  fi
+  swm_set_wol
+  if [[ -n $swm_preScript ]]; then
+    local sp; sp=$(swm_materialize_script "$swm_preScript" "$SWM_EXEC/preRun")
+    swm_run_user_script "$sp" "$swm_preTimeout"; rc=$?
+    if [[ $rc -ne 0 && $swm_preFailMode == cancel ]]; then
+      [[ $swm_gpuFix == yes ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
+      swm_vms_restore
+      echo "user pre-sleep script (rc $rc)"; return 1
+    fi
+  fi
+  swm_wol_relay "$swm_wolRelaySleep"
+  local nw=$(swm_wake_deadline)
+  mkdir -p "$SWM_RUN"
+  if [[ -n $nw ]]; then
+    # A machine whose only way back is this alarm must not suspend when the
+    # alarm cannot be armed, or nothing short of the power button will wake it.
+    if ! rtcwake -m no -t "${nw%% *}" >/dev/null 2>&1; then
+      rm -f "$SWM_RUN/last.alarm"
+      # Nothing is scheduled to bring the server back. If wake-on-LAN is armed
+      # on a real port the user can still start it, so sleep and say so. If it
+      # is not, the only way back would be the power button, so refuse.
+      local n wolok=""
+      for n in $(swm_phys_nics); do
+        [[ $(ethtool "$n" 2>/dev/null | awk -F': ' '/^[[:space:]]*Wake-on:/{print $2; exit}') == *g* ]] && wolok=yes
+      done
+      if [[ -z $wolok ]]; then
+        swm_log "the wake alarm could not be set and wake-on-LAN is off - not sleeping"
+        [[ $swm_gpuFix == yes ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
+        swm_vms_restore
+        echo "wake alarm (nothing could bring this server back)"
+        return 1
+      fi
+      swm_log "the wake alarm could not be set - sleeping anyway, wake-on-LAN is available"
+      swm_history "wake alarm could not be set"
+      [[ $swm_notify != off ]] && swm_notify "Wake alarm not set" "The hardware clock refused the alarm, so only wake-on-LAN will start this server."
+    fi
+    echo "$nw" >"$SWM_RUN/last.alarm"
+  else
+    rm -f "$SWM_RUN/last.alarm"
+  fi
+  return 0
+}
+
+swm_suspend_reason() {
+  # Explain a kernel refusal using the diagnostics for this suspend attempt.
+  #
+  # Prints "<code><TAB><sentence>": the code goes in the trace, where the
+  # six-field format allows no spaces, and the sentence is for the person.
+  #
+  # Only the text after the LAST "PM: suspend entry" belongs to this attempt.
+  # No wall-clock correlation is attempted - dmesg's monotonic stamps do not
+  # advance while suspended, which is exactly what makes them useless for
+  # matching against a real clock.
+  local out task where dev err
+  out=$(dmesg 2>/dev/null | awk '/PM: suspend entry/{buf=""} {buf = buf $0 "\n"} END{printf "%s", buf}')
+  [[ -n $out ]] || return 0
+
+  # A task that would not freeze. The kernel names the task and the call it was
+  # stuck in, and the call is the actionable half: blocked in FUSE means it was
+  # waiting on the user-share layer, which is a different problem from a device
+  # that will not power down.
+  if [[ $out == *"Freezing user space processes failed"* || $out == *"Freezing of tasks failed"* ]]; then
+    task=$(printf '%s' "$out" | sed -n 's/.*task:[[:space:]]*\([^ ][^ ]*\).*/\1/p' | head -1)
+    [[ -n $task ]] || task=something
+    case $out in
+      *fuse_*)  where=" (waiting on a user share)" ;;
+      *nfs_*)   where=" (waiting on an NFS mount)" ;;
+      *cifs_*|*smb_*) where=" (waiting on a network share)" ;;
+      *)        where="" ;;
+    esac
+    printf 'freeze:%s\t%s would not pause%s\n' "${task//[^A-Za-z0-9._-]/_}" "$task" "$where"
+    return 0
+  fi
+
+  # A remaining-freezable failure can name busy workqueues, not user tasks.
+  # Queue names and inactive entries are not evidence of a blocking reconnect.
+  if [[ $out == *"Freezing remaining freezable tasks failed"* ]]; then
+    if printf '%s\n' "$out" | awk '
+      /Freezing remaining freezable tasks failed/ {dump=1; next}
+      /Restarting kernel threads|PM: suspend exit/ {dump=0}
+      dump && /in-flight:[[:space:]].*[0-9]+:smb2_reconnect_server[[:space:]]+\[cifs\]/ {found=1}
+      END {exit !found}'; then
+      printf 'workqueue:cifs-reconnect\ta network-share reconnect prevented suspend. Check disconnected SMB mounts\n'
+    else
+      printf 'workqueue\tremaining kernel work would not pause\n'
+    fi
+    return 0
+  fi
+
+  # A device that refused its own suspend callback.
+  if [[ $out == *"failed to suspend"* ]]; then
+    dev=$(printf '%s' "$out" | sed -n 's/.*Device \([^ ][^ ]*\) failed to suspend.*/\1/p' | head -1)
+    [[ -n $dev ]] || dev=$(printf '%s' "$out" | sed -n 's/.*dpm_run_callback(): \([^ +]*\).*/\1/p' | head -1)
+    [[ -n $dev ]] || dev=unknown
+    err=$(printf '%s' "$out" | sed -n 's/.*failed to suspend[^:]*: error \(-*[0-9]*\).*/\1/p' | head -1)
+    printf 'device:%s\t%s refused to suspend%s\n' "${dev//[^A-Za-z0-9._:-]/_}" "$dev" "${err:+ (error $err)}"
+    return 0
+  fi
+
+  if [[ $out == *"Not enough free memory"* || $out == *"Cannot find swap device"* ]]; then
+    printf 'memory\tthere was not enough free memory to suspend\n'
+    return 0
+  fi
+  return 0
+}
+
+swm_do_suspend() {
+  # $1 = the explicit action: sleep | shutdown. The coordinator passes the
+  # action so manual and integration requests remain S3. A call without an
+  # explicit action uses the configured mode.
+  local action=${1:-}
+  if [[ -z $action ]]; then
+    action=sleep; [[ $swm_service == 2 ]] && action=shutdown
+  fi
+  if [[ $action == shutdown ]]; then
+    swm_history "shutdown"
+    # A suspend keeps memory, so the buffer survives it. A shutdown does not,
+    # and without this every power-off would silently discard the history.
+    swm_trace_mark off
+    swm_trace_flush
+    # The flush can block while TERM is handled; check again at the power edge.
+    [[ $SWM_STOP -eq 1 ]] && return 3
+    if ! poweroff; then
+      swm_log "poweroff failed - staying up"
+      swm_history "shutdown failed"
+      [[ $swm_notify != off ]] && swm_notify "Shutdown failed" "The poweroff command returned an error"
+      return 1
+    fi
+    return 0
+  fi
+  swm_history "sleep${SWM_SLEEP_BY:+ (requested by $SWM_SLEEP_BY)}"
+  local t0=$(swm_now)
+  mkdir -p "$SWM_RUN"; echo "$t0" >"$SWM_RUN/sleep.start"
+  [[ $SWM_STOP -eq 1 ]] && return 3
+  if ! echo -n mem >"$SWM_SYS/power/state" 2>/dev/null; then
+    # the kernel refused: without this the caller would run the whole post-wake
+    # pipeline as if a real sleep/resume had happened, and retry forever
+    local fail code sentence
+    fail=$(swm_suspend_reason)
+    code=${fail%%$'\t'*}; sentence=${fail#*$'\t'}
+    if [[ -z $fail || $code == "$sentence" ]]; then
+      code=unknown; sentence="the kernel refused, and gave no reason in the log"
+    fi
+    swm_log "suspend failed: $sentence"
+    swm_history "sleep failed - $sentence"
+    # Into the trace as well as the history: history lives in RAM and holds
+    # fifty lines, so a refusal at 3am is gone by breakfast, while the trace
+    # persists to flash and is what the report and the export both read.
+    swm_trace_mark refused "" "$code"
+    mkdir -p "$SWM_RUN"; printf '%s %s\n' "$(swm_now)" "$sentence" >"$SWM_RUN/lastfail"
+    [[ $swm_notify != off ]] && swm_notify "Sleep failed" "$sentence"
+    return 1
+  fi
+  # Both marks are written here, after the resume, rather than one on the way
+  # down: a kernel that refuses to suspend has already returned above, so this
+  # can never leave a "slept" with no matching "woke" - which the report would
+  # otherwise draw as a sleep that never ended.
+  swm_trace_mark slept "$t0"
+  swm_trace_mark woke
+  [[ $(( $(swm_now) - t0 )) -lt 2 ]] && swm_log "suspend returned immediately - the system may not support S3"
+  return 0
+}
+
+swm_record_sleep() {
+  # One flash write per wake (not per cycle) so the boot device is left alone.
+  # Only real, plausible durations count: a clock moved backwards or an absurd
+  # gap is discarded rather than inflating the total.
+  local f="$SWM_RUN/sleep.start" t0 el tot since now
+  [[ -f $f ]] || return 0
+  t0=$(cat "$f" 2>/dev/null); rm -f "$f"
+  [[ $t0 =~ ^[0-9]+$ ]] || return 0
+  now=$(swm_now); el=$(( now - t0 ))
+  [[ $el -ge 60 && $el -le 2592000 ]] || return 0
+  mkdir -p "$(dirname "$SWM_SAVINGS")" 2>/dev/null
+  tot=$(grep -m1 '^sleptSeconds=' "$SWM_SAVINGS" 2>/dev/null | tr -d '\r"'); tot=${tot#*=}
+  since=$(grep -m1 '^since=' "$SWM_SAVINGS" 2>/dev/null | tr -d '\r"'); since=${since#*=}
+  [[ $tot =~ ^[0-9]+$ ]] || tot=0
+  [[ $since =~ ^[0-9]+$ ]] || since=$t0
+  printf 'sleptSeconds="%s"\nsince="%s"\n' "$((tot + el))" "$since" >"$SWM_SAVINGS"
+  swm_record_sleep_stat "$el"
+  swm_log "slept ${el}s (running total $((tot + el))s)"
+}
+
+swm_wake_reason() {
+  local now=$(swm_now) f="$SWM_RUN/last.alarm" epoch label=""
+  [[ -f $f ]] && read -r epoch label <"$f"
+  if [[ -n $epoch ]] && [[ $((now - epoch)) -ge -90 && $((now - epoch)) -le 90 ]]; then
+    # The raw label (",safety", ",switchover") is an internal marker, not
+    # something a user ever typed or should ever see in history or a
+    # notification - swm_int_wake_label turns it into words. A label a user
+    # did type (a named wake time) passes through unchanged.
+    [[ -n $label ]] && label=$(swm_int_wake_label "$label")
+    echo "RTC alarm${label:+: $label}"
+  else
+    echo "external (WOL / power button)"
+  fi
+}
+
+swm_wake_label() { # -> the raw label of the alarm that, by time, woke us; nothing for an external wake
+  local now=$(swm_now) f="$SWM_RUN/last.alarm" epoch label=""
+  [[ -f $f ]] && read -r epoch label <"$f"
+  [[ -n $epoch ]] && [[ $((now - epoch)) -ge -90 && $((now - epoch)) -le 90 ]] && printf '%s' "$label"
+  return 0
+}
+
+swm_daemon_present() { # rc 0 when this process is the daemon, or a live daemon holds the lock
+  [[ ${SWM_DAEMON:-} == 1 ]] && return 0
+  local pid; pid=$(head -1 "$SWM_LOCK" 2>/dev/null)
+  [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null
+}
+
+swm_docker_bounded() { # $@ = docker subcommand/args
+  # A stuck dockerd must never stall the wake pipeline: same background+kill
+  # pattern as swm_run_user_script, deliberately not the external `timeout`
+  # binary, since that command does not exist on the macOS box this test
+  # suite runs on.
+  docker "$@" >/dev/null 2>&1 &
+  local pid=$! t=30
+  while kill -0 "$pid" 2>/dev/null && [[ $t -gt 0 ]]; do sleep 1; t=$((t-1)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 124
+  fi
+  wait "$pid"
+}
+
+swm_docker_names() { # bounded `docker ps` -> one running container name per line
+  local f="$SWM_RUN/docker_ps.tmp"
+  mkdir -p "$SWM_RUN"; : >"$f"
+  docker ps --format '{{.Names}}' >"$f" 2>/dev/null &
+  local pid=$! t=8
+  while kill -0 "$pid" 2>/dev/null && [[ $t -gt 0 ]]; do sleep 1; t=$((t-1)); done
+  if kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; fi
+  cat "$f" 2>/dev/null; rm -f "$f"
+}
+
+swm_restart_containers() {
+  # Containers that never recover from suspend (databases, VPN clients,
+  # anything holding a long-lived connection) get restarted here. Names are
+  # free text from the user, so split strictly on comma via an array - never
+  # unquoted word-splitting on $swm_restartContainers - so a space or a glob
+  # character (*, ?, [) in a name cannot expand against files on disk.
+  [[ -n $swm_restartContainers ]] || return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  local arr c
+  IFS=',' read -ra arr <<<"$swm_restartContainers"
+  for c in "${arr[@]}"; do
+    [[ -n $c ]] || continue
+    if swm_docker_bounded restart "$c"; then
+      swm_log "restarted container $c"
+    else
+      swm_log "could not restart container $c"
+    fi
+  done
+}
+
+swm_routable_ip() {
+  # Any global IPv4 the machine holds, excluding the container and VM bridges
+  # the host creates for itself - those are up even when the real network is not.
+  ip -4 -o addr show scope global 2>/dev/null |
+    awk '{print $2}' |
+    grep -vE '^(lo|docker[0-9]*|br-[0-9a-f]{12}|virbr|vnet|veth|tailscale|wg)' |
+    head -1
+}
+
+swm_health_check() {
+  # A quiet reassurance that the machine came back properly. Reports problems
+  # rather than trying to fix them - the user decides what to do.
+  [[ $swm_healthCheck == yes ]] || return 0
+  local problems="" t
+  # Look for a routable address anywhere rather than checking each physical
+  # NIC. On a bridged or bonded server, which is the Unraid default, the
+  # address lives on br0 or bond0 and eth0 has none of its own, so a per-NIC
+  # check would report a fault on a perfectly healthy machine. Waits for the
+  # address to appear, because link negotiation and DHCP take a moment after a
+  # resume.
+  local waited=0
+  while [[ -z $(swm_routable_ip) && $waited -lt $SWM_HEALTH_WAIT ]]; do
+    sleep 5; waited=$((waited + 5))
+  done
+  [[ -n $(swm_routable_ip) ]] || problems+="the network did not come back - no address on any interface; "
+
+  if [[ -n $swm_restartContainers ]] && command -v docker >/dev/null 2>&1; then
+    # one bounded `docker ps` for the whole list, not one per container -
+    # otherwise a slow daemon multiplies the hang risk by container count
+    local running arr c
+    running=$(swm_docker_names)
+    IFS=',' read -ra arr <<<"$swm_restartContainers"
+    for c in "${arr[@]}"; do
+      [[ -n $c ]] || continue
+      printf '%s\n' "$running" | grep -Fxq -- "$c" || problems+="container $c is not running; "
+    done
+  fi
+  if [[ -n $problems ]]; then
+    swm_log "post-wake problems: $problems"
+    swm_history "woke with problems: ${problems%; }"
+    [[ $swm_notify != off ]] && swm_notify "Problems after waking" "${problems%; }"
+  fi
+}
+
+swm_post_wake() {
+  swm_record_sleep
+  local reason=$(swm_wake_reason) n
+  # Our own switch-over alarm? Then this wake exists so a shutdown window can
+  # do its job: no settling inhibit (it would push the shutdown out), and the
+  # countdown is however long remains until that window opens. Any other wake
+  # - safety net, a wake time, the power button - is treated as an ordinary
+  # wake, so a misread here can only make the shutdown later. Only the
+  # daemon's own wake path may skip the settling inhibit, because only it
+  # goes on to run the countdown - a one-shot process exits right after this
+  # function returns and would leave the server on with nobody watching it.
+  SWM_SWITCHOVER_WAKE=""; SWM_SWITCHOVER_TIMER=0
+  if [[ ${SWM_DAEMON:-} == 1 && $(swm_wake_label) == "$SWM_SWITCHOVER_LABEL" ]]; then
+    swm_window_at "$(swm_now)"
+    if [[ $SWM_AT_OPEN == yes && $SWM_AT_ACTION == shutdown ]]; then
+      SWM_SWITCHOVER_WAKE=1; SWM_SWITCHOVER_TIMER=0
+    else
+      local so; so=$(swm_switchover_next)
+      if [[ -n $so ]]; then
+        SWM_SWITCHOVER_WAKE=1
+        SWM_SWITCHOVER_TIMER=$(( (${so%% *} - $(swm_now) + 59) / 60 ))
+        [[ $SWM_SWITCHOVER_TIMER -lt 0 ]] && SWM_SWITCHOVER_TIMER=0
+      fi
+    fi
+    [[ -n $SWM_SWITCHOVER_WAKE ]] && reason="to shut down"
+  fi
+  swm_history "wake ($reason)"
+  # The alarm has done its job either way: if it fired it is already spent, and
+  # if something else woke the machine first it is now a pending alarm for a
+  # time nobody intends. Left armed, it can switch a server back on hours after
+  # the user disabled the plugin or shut the machine down by hand. A fresh one
+  # is programmed before every sleep, so nothing between here and then wants it.
+  #
+  # Deliberately here and not in the stop path: in Shutdown mode the alarm is
+  # the only thing that brings the machine back from being powered off, and
+  # clearing it when the daemon stops would break exactly that. This runs only
+  # after a real resume, which Shutdown mode never reaches.
+  rtcwake -m disable >/dev/null 2>&1
+  rm -f "$SWM_RUN/last.alarm"
+  if [[ $swm_autoneg == yes ]]; then
+    for n in $(swm_phys_nics); do ethtool -r "$n" 2>/dev/null; done
+    sleep 2
+  fi
+  [[ $swm_dhcpRenew == yes ]] && { /sbin/dhcpcd -n 2>/dev/null; sleep 5; }
+  [[ $swm_gpuFix == yes ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
+  swm_vms_restore
+  swm_restart_containers
+  if [[ -n $swm_postScript ]]; then
+    local sp; sp=$(swm_materialize_script "$swm_postScript" "$SWM_EXEC/postRun")
+    swm_run_user_script "$sp" "$swm_preTimeout"
+  fi
+  swm_wol_relay "$swm_wolRelayWake"
+  if [[ -n $swm_postUserScripts ]]; then
+    # nothing is waiting on these the way sleep waits on the pre-sleep ones, so
+    # they run detached rather than holding up the rest of the wake
+    (
+      if ! swm_us_run_list "$swm_postUserScripts"; then
+        w=$(cat "$SWM_RUN/prep.failed" 2>/dev/null || cat "$SWM_RUN/prep.missing" 2>/dev/null)
+        swm_log "post-wake script '$w' failed"
+        swm_history "post-wake script '$w' failed"
+        [[ $swm_notify != off ]] && swm_notify "Wake script problem" "post-wake script '$w' failed"
+      fi
+      rm -f "$SWM_RUN/prep.failed" "$SWM_RUN/prep.missing"
+    ) &
+  fi
+  [[ ${swm_holdoff:-0} -gt 0 && -z $SWM_SWITCHOVER_WAKE ]] && swm_inhibit_set "$swm_holdoff" wake
+  swm_health_check
+  if [[ $swm_notify != off ]]; then
+    if [[ -n $SWM_SWITCHOVER_WAKE ]]; then
+      swm_notify "Woke to shut down" "Woken as scheduled, so the server can shut down when its shutdown window opens."
+    else
+      swm_notify "Server woke up" "Wake reason: $reason"
+    fi
+  fi
+  return 0
+}
+
+swm_timer_after_wake() {
+  # After a suspend the countdown starts again from the idle time of the
+  # window now in force - unless our own switch-over alarm woke us, when it
+  # is however long remains until the shutdown window opens.
+  swm_window_now
+  if [[ -n $SWM_SWITCHOVER_WAKE ]]; then SWM_TIMER=$SWM_SWITCHOVER_TIMER; SWM_SWITCHOVER_WAKE=""
+  else SWM_TIMER=$SWM_WIN_IDLE; fi
+}
+
+SWM_TIMER=0
+SWM_ACTION=wait
+SWM_WIN_OPEN=no; SWM_WIN_ACTION=sleep; SWM_WIN_IDLE=30; SWM_WIN_WAKE=yes; SWM_WIN_REASON=""
+SWM_SWITCHOVER_WAKE=""; SWM_SWITCHOVER_TIMER=0; SWM_DAEMON=""
+
+swm_json_escape() {
+  # escape backslash and quote, then drop control bytes: a stray newline or tab
+  # in a reason would otherwise make status.json unparseable for the UI
+  printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g' | tr -d '\000-\037'
+}
+
+swm_eval_checks() {
+  # Run every gate and monitor once, recording each result. Sets
+  # SWM_CHECKS_JSON, SWM_BLOCKED and SWM_ACTIVITY. The daemon advances its
+  # samples; 'observe' reads the same authoritative files without changing them.
+  local SWM_OBSERVE=0
+  [[ ${1:-} == observe ]] && SWM_OBSERVE=1
+  #
+  # A gate FREEZES the countdown, an activity check RESETS it. Network is a
+  # gate, unlike the other measurements, because it is the one signal that is
+  # mostly machine noise rather than a person: containers, tunnels and agents
+  # chatter in bursts, and under a reset rule any pattern repeating faster
+  # than the idle timer would make sleep arithmetically impossible rather
+  # than merely delayed. Freezing keeps the quiet minutes already earned, so a burst costs a
+  # minute instead of the whole countdown, while sustained traffic still holds
+  # sleep off indefinitely. Sessions, SMB and disks stay resets: those mean
+  # somebody is actually using the server, and after real use a full idle period
+  # should start again.
+  local checks="" name fn kind reason state d
+  local defs="inhibit:gate:swm_gate_inhibit schedule:gate:swm_gate_schedule parity:gate:swm_gate_parity pools:gate:swm_gate_pools mover:gate:swm_gate_mover vms:gate:swm_gate_vms process:gate:swm_gate_process media:gate:swm_gate_media network:gate:swm_act_network disks:activity:swm_act_disks sessions:activity:swm_act_sessions smb:activity:swm_act_smb hosts:activity:swm_act_ping"
+  SWM_BLOCKED=""; SWM_ACTIVITY=""; SWM_BLOCKING_NAMES=""
+  for d in $defs; do
+    name=${d%%:*}; kind=${d#*:}; kind=${kind%%:*}; fn=${d##*:}
+    if reason=$($fn); then
+      state=ok
+    else
+      if [[ $kind == gate ]]; then state=blocked; SWM_BLOCKED=1; else state=active; SWM_ACTIVITY=1; fi
+      SWM_BLOCKING_NAMES+="$name,"
+      # Kept so the Status tab can name what restarted the countdown, in the
+      # check's own words. bash 3.2 has no associative arrays, hence printf -v.
+      printf -v "swm_reason_$name" '%s' "$reason"
+    fi
+    checks+="{\"name\":\"$name\",\"kind\":\"$kind\",\"state\":\"$state\",\"reason\":\"$(swm_json_escape "$reason")\"},"
+  done
+  SWM_CHECKS_JSON="[${checks%,}]"
+  [[ -z $SWM_BLOCKED && -z $SWM_ACTIVITY ]]
+}
+
+swm_stats_stamp() {
+  # A settings change invalidates the tally: someone who raises the network
+  # limit and then still sees "network traffic 2h" counted under the previous
+  # limit would conclude their change had no effect. cksum is in every POSIX
+  # userland, unlike md5sum on some of them.
+  # the redirect fails noisily if the file is absent, before cksum can swallow it
+  [[ -f $SWM_CFG ]] || { echo 0; return; }
+  cksum <"$SWM_CFG" | awk '{print $1}'
+}
+
+swm_stats_get() { # $1 = key, $2 = file -> value or 0
+  local m
+  m=$(grep -oE "(^|[[:space:]])$1=[0-9]+" "$2" 2>/dev/null | head -1)
+  swm_int "${m##*=}" 0
+}
+
+swm_record_blockers() {
+  # Answers "why didn't it sleep last night?" - so it counts only the minutes
+  # when sleep was actually POSSIBLE. Being outside the schedule, or having
+  # inhibited it by hand, are not reasons the server stayed awake; they are the
+  # user saying "not yet", and counting them buries the real answer under the
+  # thing they already know. One cycle is one minute, so the counts are minutes.
+  local f="$SWM_RUN/blockers.csv" now stamp start
+  mkdir -p "$SWM_RUN"
+  now=$(swm_now)
+  stamp=$(swm_stats_stamp)
+  start=$(swm_stats_get start "$f")
+  # a rolling day of WALL-CLOCK time, not of cycles: a server that sleeps half
+  # the day would take two real days to accumulate a day's worth of cycles, and
+  # calling that "the last 24 hours" would simply be untrue
+  if [[ $start -eq 0 ]] || [[ $((now - start)) -gt 86400 ]] ||
+     [[ $(grep -oE '(^|[[:space:]])cfg=[0-9]+' "$f" 2>/dev/null | head -1 | sed 's/.*=//') != "$stamp" ]]; then
+    printf 'start=%s cfg=%s\n' "$now" "${stamp:-0}" >"$f"
+    start=$now
+  fi
+
+  local eligible sleeps slept new n c
+  eligible=$(swm_stats_get eligible "$f")
+  sleeps=$(swm_stats_get sleeps "$f")
+  slept=$(swm_stats_get slept "$f")
+
+  # deliberate settings are not reasons - they are the denominator
+  case ",$SWM_BLOCKING_NAMES," in
+    *,schedule,*|*,inhibit,*) ;;
+    *) eligible=$((eligible + 1)) ;;
+  esac
+
+  # How far the countdown actually got, and what kept knocking it back. Blocked
+  # minutes on their own cannot answer "why didn't it sleep?": a handful of
+  # scattered blocking minutes is a handful of separate interruptions, each one
+  # discarding a whole countdown. Progress is measured against the timer rather
+  # than by counting clear cycles, so a gate that merely freezes the countdown
+  # keeps the progress already made instead of appearing to lose it.
+  local best resets progress
+  best=$(swm_stats_get best "$f")
+  resets=$(swm_stats_get resets "$f")
+  progress=$(( SWM_WIN_IDLE - SWM_TIMER ))
+  [[ $progress -gt 0 && $progress -gt $best ]] && best=$progress
+
+  # An activity check restarts the countdown; a gate only freezes it. Only the
+  # first is an interruption, and only the first is worth reporting.
+  local hit=""
+  if [[ -z $SWM_BLOCKED && -n $SWM_ACTIVITY ]]; then
+    for n in disks sessions smb hosts; do
+      case ",$SWM_BLOCKING_NAMES," in *",$n,"*) hit=$n; break ;; esac
+    done
+    if [[ -n $hit ]]; then
+      resets=$((resets + 1))
+      c=$(swm_stats_get "r_$hit" "$f"); printf -v "swm_reset_$hit" '%s' "$((c + 1))"
+      local why; eval "why=\${swm_reason_$hit:-}"
+      printf '%s %s %s\n' "$now" "$hit" "$why" >"$SWM_RUN/lastreset"
+    fi
+  fi
+
+  new="start=$start cfg=${stamp:-0} eligible=$eligible sleeps=$sleeps slept=$slept best=$best resets=$resets"
+  for n in disks sessions smb hosts; do
+    eval "c=\${swm_reset_$n:-}"
+    [[ -n $c ]] || c=$(swm_stats_get "r_$n" "$f")
+    [[ $c -gt 0 ]] && new+=" r_$n=$c"
+    unset "swm_reset_$n"
+  done
+  for n in parity pools mover vms process media disks network sessions smb hosts; do
+    # anchor on line-start or whitespace: an unanchored match could cross into
+    # a longer key this name is a SUFFIX of (a future "vmhosts=3" would satisfy
+    # an unanchored "hosts=" search)
+    c=$(swm_stats_get "$n" "$f")
+    case ",$SWM_BLOCKING_NAMES," in
+      *",schedule,"*|*",inhibit,"*) ;;              # not eligible: count nothing
+      *",$n,"*) c=$((c + 1)) ;;
+    esac
+    [[ $c -gt 0 ]] && new+=" $n=$c"
+  done
+  echo "$new" >"$f"
+}
+
+swm_record_sleep_stat() { # $1 = seconds slept
+  # the good-news half of the same window: what it DID, not only what stopped it
+  local f="$SWM_RUN/blockers.csv" sleeps slept rest
+  [[ -f $f ]] || return 0
+  sleeps=$(( $(swm_stats_get sleeps "$f") + 1 ))
+  slept=$(( $(swm_stats_get slept "$f") + $(swm_int "$1" 0) ))
+  rest=$(sed -E 's/(^| )sleeps=[0-9]+//; s/(^| )slept=[0-9]+//' "$f")
+  printf '%s sleeps=%s slept=%s\n' "$rest" "$sleeps" "$slept" >"$f"
+}
+
+swm_cycle() {
+  # The window in force decides the action and the idle time for this cycle.
+  # The countdown is clamped to that idle time: a 30 minute day window
+  # handing over to a 10 minute night window must not carry 25 minutes of
+  # countdown across the boundary. The clamp only ever shortens to the value
+  # the user set for the window now in force, never below it.
+  swm_window_now
+  [[ $SWM_TIMER -gt $SWM_WIN_IDLE ]] && SWM_TIMER=$SWM_WIN_IDLE
+  swm_eval_checks
+
+  SWM_HOLD=""
+  SWM_ACTION=wait
+
+  # Pre-sleep user scripts run in the background, so the daemon stays awake to
+  # them: conditions keep being evaluated and - the point of the exercise - if
+  # someone starts using the server while a long backup runs, the sleep is
+  # abandoned rather than carried out afterwards on a machine now in use.
+  if swm_us_running; then
+    SWM_STATE=preparing
+    local mins; mins=$(swm_us_elapsed)
+    SWM_HOLD="running your pre-sleep scripts - $(cat "$SWM_RUN/prep.current" 2>/dev/null || echo "…") (${mins} min)"
+    if [[ -n $SWM_BLOCKED || -n $SWM_ACTIVITY ]]; then
+      swm_us_abandon; SWM_PREP_OWNED=""
+      swm_log "sleep abandoned while preparing: ${SWM_BLOCKED:-$SWM_ACTIVITY}"
+      swm_history "sleep abandoned - the server became busy again"
+      SWM_STATE=waiting; SWM_TIMER=$SWM_WIN_IDLE
+    elif [[ ${swm_userScriptCeiling:-0} -gt 0 && $mins -ge $swm_userScriptCeiling ]]; then
+      swm_us_abandon; SWM_PREP_OWNED=""
+      swm_log "pre-sleep scripts exceeded the ${swm_userScriptCeiling} min limit - giving up"
+      swm_history "gave up waiting for the pre-sleep scripts"
+      [[ $swm_notify != off ]] && swm_notify "Pre-sleep scripts gave up" "They ran for over $swm_userScriptCeiling minutes."
+      SWM_STATE=waiting; SWM_TIMER=$SWM_WIN_IDLE
+    elif [[ ${swm_userScriptWarnMinutes:-0} -gt 0 && $mins -ge $swm_userScriptWarnMinutes && ! -f $SWM_RUN/prep.warned ]]; then
+      : >"$SWM_RUN/prep.warned"
+      [[ $swm_notify != off ]] && swm_notify "Pre-sleep script still running" "$(cat "$SWM_RUN/prep.current" 2>/dev/null) has been running for $mins minutes."
+    fi
+    swm_record_blockers; swm_write_status; return 0
+  fi
+
+  # the runner has finished since the last cycle: act on how it went
+  if [[ -f $SWM_RUN/prep.rc ]]; then
+    # ...but only if this daemon is the one that started it. The run dir is
+    # tmpfs and outlives a restart, so a result from a previous daemon would
+    # otherwise be read as this one's and sleep the server without a countdown.
+    if [[ -z ${SWM_PREP_OWNED:-} ]]; then
+      rm -f "$SWM_RUN"/prep.rc "$SWM_RUN"/prep.failed "$SWM_RUN"/prep.missing \
+            "$SWM_RUN"/prep.pid "$SWM_RUN"/prep.started "$SWM_RUN"/prep.warned
+      swm_log "discarded a pre-sleep script result left by a previous run"
+    else
+    local prc; prc=$(head -1 "$SWM_RUN/prep.rc")
+    # a runner killed between creating the file and writing to it leaves it
+    # empty, which must not be read as a clean exit
+    [[ $prc =~ ^[0-9]+$ ]] || prc=1
+    local which; which=$(cat "$SWM_RUN/prep.failed" 2>/dev/null || cat "$SWM_RUN/prep.missing" 2>/dev/null)
+    rm -f "$SWM_RUN"/prep.pid "$SWM_RUN"/prep.rc "$SWM_RUN"/prep.started "$SWM_RUN"/prep.warned
+    if [[ $prc -ne 0 ]]; then
+      local what="pre-sleep script '$which' failed (rc $prc)"
+      [[ -f $SWM_RUN/prep.missing ]] && what="pre-sleep script '$which' no longer exists in User Scripts"
+      rm -f "$SWM_RUN"/prep.failed "$SWM_RUN"/prep.missing
+      swm_log "$what"
+      swm_history "$what"
+      [[ $swm_notify != off ]] && swm_notify "Sleep script problem" "$what"
+      if [[ $swm_preFailMode == cancel ]]; then
+        SWM_STATE=waiting; SWM_TIMER=$SWM_WIN_IDLE; SWM_PREP_OWNED=""
+        swm_record_blockers; swm_write_status; return 0
+      fi
+    fi
+    rm -f "$SWM_RUN"/prep.failed "$SWM_RUN"/prep.missing
+    # The scripts may have taken an hour, so consult the conditions again
+    # before acting on a decision that was made before they started. Anything
+    # that has become busy in the meantime abandons the sleep.
+    if [[ -n $SWM_BLOCKED || -n $SWM_ACTIVITY ]]; then
+      swm_log "sleep abandoned after the pre-sleep scripts: ${SWM_BLOCKED:-$SWM_ACTIVITY}"
+      swm_history "sleep abandoned - the server became busy again"
+      SWM_STATE=waiting; SWM_TIMER=$SWM_WIN_IDLE; SWM_PREP_OWNED=""
+      swm_record_blockers; swm_write_status; return 0
+    fi
+    SWM_ACTION=sleep
+    SWM_STATE=counting
+    SWM_PREP_OWNED=""
+    swm_record_blockers; swm_write_status
+    return 0
+    fi
+  fi
+
+  if [[ -n $SWM_BLOCKED ]]; then
+    SWM_STATE=blocked                     # freeze timer
+  elif [[ -n $SWM_ACTIVITY ]]; then
+    SWM_STATE=waiting; SWM_TIMER=$SWM_WIN_IDLE
+  else
+    SWM_STATE=counting
+    if [[ $SWM_TIMER -gt 0 ]]; then
+      SWM_TIMER=$((SWM_TIMER - 1))
+    else
+      # The deadline, not just the user's wake times: the safety net and a
+      # scheduled-task alarm bring the server back just as surely, and
+      # suspending for less than minSleep to satisfy one of those is the
+      # suspend/resume churn this check exists to prevent.
+      local nw=$(swm_wake_deadline)
+      local so=""; [[ $SWM_WIN_ACTION == sleep ]] && so=$(swm_switchover_next)
+      if [[ -n $so && $(( ${so%% *} - $(swm_now) )) -le $(( ${so#* } * 60 )) ]]; then
+        # A shutdown window opens within its own lead. Suspending now would
+        # mean waking again almost at once to do the shutdown; wait for it.
+        SWM_HOLD="shutting down at $(swm_hm_of "${so%% *}") instead of sleeping now"
+        swm_log "not sleeping: $SWM_HOLD"
+      elif [[ -n $nw && $(( ${nw%% *} - $(swm_now) )) -lt $((swm_minSleep * 60)) ]]; then
+        # Everything is idle and the timer has run out, but waking again
+        # almost immediately is worse than not sleeping at all. Record why, so
+        # the Status tab can explain a countdown that finished without a sleep.
+        SWM_HOLD="the next wake is only $(( (${nw%% *} - $(swm_now)) / 60 + 1 )) min away, less than the $swm_minSleep min minimum useful sleep"
+        swm_log "not sleeping: $SWM_HOLD"
+      elif [[ -n $swm_preUserScripts ]]; then
+        swm_us_start "$swm_preUserScripts"
+        SWM_PREP_OWNED=1
+        SWM_STATE=preparing
+        SWM_HOLD="running your pre-sleep scripts"
+        swm_log "running pre-sleep user scripts"
+      else
+        SWM_ACTION=sleep
+      fi
+    fi
+  fi
+  swm_record_blockers
+  swm_write_status
+  swm_trace_record
+  swm_attr_sample
+  swm_monitoring && swm_monitor_check
+  return 0
+}
+
+swm_attr_map() {
+  # name -> pid for containers, name -> interface for VMs. Rebuilt occasionally
+  # rather than every cycle: the set only changes when something starts or
+  # stops, and asking docker is the one expensive part of this.
+  local f="$SWM_RUN/attr.map" age now
+  now=$(swm_now)
+  if [[ -f $f ]]; then
+    age=$(head -1 "$f" 2>/dev/null)
+    [[ $age =~ ^[0-9]+$ ]] && [[ $((now - age)) -lt $SWM_ATTR_REFRESH ]] && return 0
+  fi
+  mkdir -p "$SWM_RUN"
+  { printf '%s\n' "$now"
+    if command -v docker >/dev/null 2>&1; then
+      local ids
+      ids=$(docker ps -q 2>/dev/null)
+      if [[ -n $ids ]]; then
+        # One batched call for every container, not one call each.
+        docker inspect --format '{{.Name}} {{.State.Pid}}' $ids 2>/dev/null |
+          while read -r nm pid; do
+            nm=${nm#/}
+            [[ $pid =~ ^[0-9]+$ && $pid -gt 0 ]] || continue
+            # A container started with --net=host shares the host's network
+            # namespace, so its counters ARE the host's. Attributing those to it
+            # would blame one container for everything the machine did.
+            # Quoted deliberately: a namespace link reads as net:[4026531840],
+            # and unquoted that is a glob character class, so identical
+            # namespaces compare as different and every host-networked
+            # container slips through the filter it exists to catch.
+            [[ $(readlink "$SWM_PROC/$pid/ns/net" 2>/dev/null) == \
+               "$(readlink "$SWM_PROC/1/ns/net" 2>/dev/null)" ]] && continue
+            printf 'c %s %s\n' "$nm" "$pid"
+          done
+      fi
+    fi
+    if command -v virsh >/dev/null 2>&1; then
+      local vm ifc
+      for vm in $(virsh list --name 2>/dev/null); do
+        [[ -n $vm ]] || continue
+        # virsh indents its rows, so anchoring to the start of the line never
+        # matches. Take the first field of the first row that looks like a tap.
+        ifc=$(virsh domiflist "$vm" 2>/dev/null | awk '$1 ~ /^vnet[0-9]+$/ {print $1; exit}')
+        [[ -n $ifc ]] && printf 'v %s %s\n' "$vm" "$ifc"
+      done
+    fi
+    # A group's exit status is that of its last command. Without this, a final
+    # conditional that happens to be false - no VMs with tap devices, say -
+    # makes the whole thing "fail", the && below never runs, and a perfectly
+    # good map is built into a .tmp file and thrown away every cycle.
+    :
+  } >"$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f"
+}
+
+swm_attr_sample() {
+  # Per-container and per-VM byte counters, once a cycle. Containers are read
+  # from /proc/<pid>/net/dev, which is namespace-aware, so no nsenter and no
+  # process spawn per container - about 30ms for thirty of them.
+  swm_attr_map
+  local map="$SWM_RUN/attr.map" cur="$SWM_RUN/attr.cur" prev="$SWM_RUN/attr.prev"
+  local kind name ref bytes now
+  now=$(swm_now)
+  [[ -f $map ]] || return 0
+  { while read -r kind name ref; do
+      case $kind in
+        c) bytes=$(awk '/^[[:space:]]*eth0:/{print $2+$10; exit}' "$SWM_PROC/$ref/net/dev" 2>/dev/null) ;;
+        v) bytes=$(awk -v i="$ref:" '$1==i {print $2+$10; exit}' "$SWM_PROC/net/dev" 2>/dev/null) ;;
+        *) continue ;;
+      esac
+      [[ $bytes =~ ^[0-9]+$ ]] && printf '%s %s %s\n' "$name" "$bytes" "$now"
+    done < <(tail -n +2 "$map")
+  } >"$cur.tmp" 2>/dev/null && mv -f "$cur.tmp" "$cur"
+
+  # Deltas against the previous snapshot, in KB/s.
+  if [[ -f $prev ]]; then
+    awk 'NR==FNR {b[$1]=$2; t[$1]=$3; next}
+         ($1 in b) && $3 > t[$1] && $2 >= b[$1] {
+           printf "%s %d\n", $1, ($2 - b[$1]) / ($3 - t[$1]) / 1024
+         }' "$prev" "$cur" | sort -k2 -rn >"$SWM_RUN/attr.rate.tmp" 2>/dev/null \
+      && mv -f "$SWM_RUN/attr.rate.tmp" "$SWM_RUN/attr.rate"
+  fi
+  cp -f "$cur" "$prev" 2>/dev/null
+  return 0
+}
+
+swm_attr_list() { cat "$SWM_RUN/attr.rate" 2>/dev/null; }
+
+swm_attr_top() { # -> "name kbs" for the busiest thing, if it is worth naming
+  local name kbs
+  read -r name kbs < <(swm_attr_list) 2>/dev/null
+  [[ -n $name ]] || return 1
+  # Below this it is noise, and naming a name implies a culprit.
+  [[ $(swm_int "${kbs:-0}" 0) -ge 20 ]] || return 1
+  printf '%s %s' "$name" "$kbs"
+}
+
+swm_monitor_days() { # -> a period between one day and a week
+  # Bounded on purpose. A monitoring session that can only run for a week
+  # cannot be left on and forgotten, which is a structural answer to the
+  # problem rather than a nagging one.
+  local d; d=$(swm_int "${1:-2}" 2)
+  [[ $d -lt 1 ]] && d=1
+  [[ $d -gt 7 ]] && d=7
+  printf '%s' "$d"
+}
+
+swm_monitoring() { [[ $swm_service == 3 ]]; }
+
+swm_monitor_act() {
+  # The conditions were met and the machine would have gone down. Record the
+  # moment instead of acting on it: this is the whole point of the mode.
+  local what=slept
+  [[ $SWM_WIN_ACTION == shutdown ]] && what="shut down"
+  swm_log "monitor: conditions met, would have $what now"
+  swm_history "would have $what"
+  mkdir -p "$SWM_RUN"
+  printf '%s\n' "$(swm_now)" >>"$SWM_RUN/monitor.would"
+}
+
+swm_monitor_check() {
+  # The period ends by itself. Say so once, through Unraid's own notifications,
+  # and leave the choice of what to do next to the person - waking to a server
+  # that had quietly started suspending itself is the one surprise worth
+  # avoiding.
+  local until now
+  until=$(swm_int "${swm_monitorUntil:-0}" 0)
+  [[ $until -gt 0 ]] || return 0
+  now=$(swm_now)
+  [[ $now -ge $until ]] || return 0
+  [[ -f $SWM_RUN/monitor.done ]] && return 0
+  mkdir -p "$SWM_RUN"; printf '%s\n' "$now" >"$SWM_RUN/monitor.done"
+  swm_history "monitoring finished"
+  swm_notify "Monitoring finished" "Sleep & Wake Manager has finished watching this server. Open its Status tab to see what it found, and switch Execute function to Sleep when you are ready."
+}
+
+swm_trace_record() {
+  # One line per cycle: when, what state, how far the countdown got, what the
+  # network was doing, whether the sleep window was open, and what was blocking.
+  #
+  # Everything downstream reads this rather than keeping its own tally: the
+  # report, the network floor, the attribution, the export. Most questions
+  # about why a server did or did not sleep are answered directly by a file
+  # like this.
+  #
+  # Cycles outside the sleep window are recorded too, deliberately. The most
+  # useful thing the report can say is "your window is in the wrong place, this
+  # server goes quiet at 21:30" - and that is only computable from data outside
+  # the window. Discarding it would blind the report permanently, so it is
+  # tagged instead and filtered when read.
+  local f="$SWM_RUN/trace" kbs win blockers
+  mkdir -p "$SWM_RUN"
+  kbs=$(cat "$SWM_RUN/net.kbs" 2>/dev/null); [[ $kbs =~ ^[0-9]+$ ]] || kbs=-
+  case ",$SWM_BLOCKING_NAMES," in *,schedule,*) win=0 ;; *) win=1 ;; esac
+  blockers=${SWM_BLOCKING_NAMES%,}; [[ -n $blockers ]] || blockers=-
+  printf '%s %s %s %s %s %s\n' "$(swm_now)" "${SWM_STATE:-unknown}" \
+         "${SWM_TIMER:-0}" "$kbs" "$win" "$blockers" >>"$f"
+  # Trimming every cycle would rewrite the whole file every minute for no
+  # reason, so let it overrun and cut it back in batches.
+  local n; n=$(wc -l <"$f" 2>/dev/null); n=$(swm_int "${n// /}" 0)
+  [[ $n -gt $((SWM_TRACE_MAX + 320)) ]] && swm_trace_trim
+  return 0
+}
+
+swm_trace_mark() {
+  # A line in the trace for something that happened between cycles. Sleeping is
+  # the one that matters: no cycles run while suspended, so a sleep is a hole in
+  # the trace - and a hole is also what a stopped daemon, a reboot and a crash
+  # all look like. Without a marker the report cannot tell the plugin working
+  # perfectly apart from the plugin not running at all, which are the two
+  # readings a person most needs to distinguish.
+  #
+  # Same six fields as a cycle line so one reader handles both.
+  # $1 = event, $2 = when (defaults to now), $3 = code for the last field
+  mkdir -p "$SWM_RUN"
+  printf '%s %s 0 - 1 %s\n' "${2:-$(swm_now)}" "$1" "${3:--}" >>"$SWM_RUN/trace"
+  return 0
+}
+
+swm_trace_trim() {
+  local f="$SWM_RUN/trace"
+  [[ -f $f ]] || return 0
+  tail -n "$SWM_TRACE_MAX" "$f" >"$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f"
+}
+
+swm_trace_flush() {
+  # Copy anything new to flash. Called when the daemon stops and before a
+  # shutdown powers the machine off - events, not a timer, so the boot device
+  # sees a handful of writes a week rather than one a minute.
+  local f="$SWM_RUN/trace" out="$SWM_HISTORY/trace.log" mark="$SWM_HISTORY/.last" last now
+  [[ -s $f ]] || return 0
+  mkdir -p "$SWM_HISTORY" 2>/dev/null || return 0
+  last=$(cat "$mark" 2>/dev/null); [[ $last =~ ^[0-9]+$ ]] || last=0
+  # Only lines newer than the last flush, so repeated flushes cannot duplicate.
+  awk -v a="$last" '$1 > a' "$f" >>"$out" 2>/dev/null
+  tail -1 "$f" | awk '{print $1}' >"$mark"
+  # Rotate: a week of per-minute history is about 400 KB, and anything older is
+  # better served by the daily summaries.
+  now=$(swm_now)
+  awk -v c="$((now - SWM_TRACE_KEEP))" '$1 >= c' "$out" >"$out.tmp" 2>/dev/null && mv -f "$out.tmp" "$out"
+}
+
+swm_write_status() {
+  mkdir -p "$SWM_RUN"
+  # the deadline (user wake time or the safety-net fallback, whichever is
+  # sooner), not the raw wake time - the UI must show whichever will actually
+  # bring the server back, not just what the user configured
+  local nw=$(swm_wake_deadline)
+  # When the schedule next opens, or when the open one closes. "Sleep is not
+  # permitted right now" invites the obvious question, and this answers it.
+  local win winstate winat
+  win=$(swm_window_next); winstate=${win%% *}; winat=${win#* }
+  [[ $winstate == always ]] && winat=""
+  # What the schedule does here and what it does next, so a page can say
+  # "sleeps until 23:00, then shuts down" rather than "open until 23:00".
+  local act=$SWM_WIN_ACTION nxt nxtact=none
+  [[ $SWM_WIN_OPEN == yes ]] || act=none
+  nxt=$(swm_schedule_next)
+  if [[ -n $nxt && $nxt != always ]]; then
+    set -- $nxt
+    [[ $2 == open ]] && nxtact=$3
+  fi
+  # The last refused suspend, so the page can say why rather than leaving a
+  # countdown that reaches zero and visibly does nothing.
+  local lf lfat="" lftext=""
+  lf=$(head -1 "$SWM_RUN/lastfail" 2>/dev/null)
+  if [[ -n $lf ]]; then lfat=${lf%% *}; lftext=${lf#* }; fi
+  cat >"$SWM_RUN/status.json.tmp" <<EOF
+{"updated":$(swm_now),"state":"$SWM_STATE","timer":$SWM_TIMER,"idleMinutes":$swm_idleMinutes,"action":"$act","windowIdle":$SWM_WIN_IDLE,"windowNextAction":"$nxtact","nextWake":"${nw%% *}","nextWakeLabel":"$(swm_json_escape "${nw#* }")","windowState":"$winstate","windowAt":"$winat","hold":"$(swm_json_escape "${SWM_HOLD:-}")","monitor":"$( swm_monitoring && echo yes || echo no )","monitorUntil":"$(swm_int "${swm_monitorUntil:-0}" 0)","monitorDone":"$( [[ -f $SWM_RUN/monitor.done ]] && echo yes || echo no )","lastFailAt":"$(swm_int "${lfat:-0}" 0)","lastFail":"$(swm_json_escape "$lftext")","checks":$SWM_CHECKS_JSON}
+EOF
+  mv -f "$SWM_RUN/status.json.tmp" "$SWM_RUN/status.json"
+}
+
+SWM_STOP=0
+swm_request_stop() {
+  # Do NOT abort mid-pipeline: a half-finished pre-sleep would leave VMs paused
+  # or the GPU driver unloaded with nothing to restore them. Just raise a flag
+  # that is honoured at the next safe boundary.
+  SWM_STOP=1
+  # Before anything else. The graceful exit below can take a couple of minutes
+  # while a pre-sleep pipeline finishes, and a machine being shut down may not
+  # wait that long - so persist the history now rather than on the way out.
+  swm_trace_flush
+  swm_log "stop requested - will exit after the current stage"
+  [[ -n ${SWM_SLEEP_PID:-} ]] && kill "$SWM_SLEEP_PID" 2>/dev/null
+  # Take the user-script runner with us. Left alone it keeps running as root
+  # with no daemon watching it, and writes a result the next daemon would act
+  # on as though it were its own.
+  swm_us_running && { swm_us_abandon; SWM_PREP_OWNED=""; }
+}
+
+# --- the sleep coordinator --------------------------------------------------
+# One owner for the VM/GPU/script/suspend/post-wake pipeline, whoever asks:
+# the daemon's countdown, the web button, or a desktop client over SSH. The
+# operation lock is what makes "exactly one pipeline at a time" true rather
+# than assumed; the request files are how a detached caller learns what
+# happened after the machine itself went away mid-operation.
+
+: "${SWM_REQ_DIR:=$SWM_RUN/requests}"
+: "${SWM_OP_LOCK:=$SWM_RUN/op.lck}"
+# Keep admission outside the working directory: removal leaves the closed
+# marker behind until installation reopens it, or tmpfs clears at boot.
+: "${SWM_ADMISSION_DIR:=${SWM_RUN}.admission}"
+
+swm_admission_lock() {
+  mkdir -p "$SWM_ADMISSION_DIR" || return 1
+  local tries=0
+  until mkdir "$SWM_ADMISSION_DIR/guard" 2>/dev/null; do
+    tries=$((tries+1)); [[ $tries -lt 100 ]] || return 1
+    sleep .01
+  done
+}
+swm_admission_unlock() { rmdir "$SWM_ADMISSION_DIR/guard"; }
+
+swm_admission_dead() { swm_req_pid_absent "$1"; }
+
+swm_admission_empty() { # called with guard held; prune only proven dead readers
+  local f pid busy=0
+  for f in "$SWM_ADMISSION_DIR"/reader.*; do
+    [[ -e $f ]] || continue
+    pid=${f##*.}
+    if swm_admission_dead "$pid"; then rm -f "$f" || busy=1
+    else busy=1; fi
+  done
+  [[ $busy -eq 0 ]]
+}
+
+swm_admit() {
+  local me=${BASHPID:-$$} rc=1
+  swm_admission_lock || return 1
+  if [[ ! -e $SWM_ADMISSION_DIR/closed ]]; then
+    swm_admission_empty || :
+    printf '%s\n' "$me" >"$SWM_ADMISSION_DIR/reader.$me" && rc=0
+  fi
+  swm_admission_unlock || return 1
+  return "$rc"
+}
+
+swm_maintenance() { # begin PID | ready PID | install-open
+  local action=$1 owner=${2:-} previous rc=1
+  case $action in
+    begin|ready) [[ $owner =~ ^[1-9][0-9]*$ ]] || return 2 ;;
+    install-open) ;;
+    *) return 2 ;;
+  esac
+  swm_admission_lock || return 1
+  previous=$(cat "$SWM_ADMISSION_DIR/closed" 2>/dev/null)
+  case $action in
+    begin)
+      if [[ ! -e $SWM_ADMISSION_DIR/closed || $previous == "$owner" ]] || swm_admission_dead "$previous"; then
+        printf '%s\n' "$owner" >"$SWM_ADMISSION_DIR/closed" && rc=0
+      fi ;;
+    ready)
+      if [[ -e $SWM_ADMISSION_DIR/closed && $previous == "$owner" ]] && swm_admission_empty; then rc=0; fi ;;
+    install-open)
+      if [[ ! -e $SWM_ADMISSION_DIR/closed ]]; then rc=0
+      elif swm_admission_dead "$previous" && swm_admission_empty; then
+        rm -f "$SWM_ADMISSION_DIR/closed" && rc=0
+      fi ;;
+  esac
+  swm_admission_unlock || return 1
+  return "$rc"
+}
+
+# The owner id must be read INLINE, never through $(...). A command
+# substitution runs a subshell, and on bash >=4 $BASHPID inside it is that
+# transient subshell's pid - so acquire and release would each capture a
+# different, already-dead pid and never agree, leaking the lock on every real
+# operation. macOS bash 3.2 hides this (it leaves $BASHPID empty in a subshell,
+# falling back to a stable $$), so a test suite run there cannot catch the
+# mistake. `local me=${BASHPID:-$$}` is a plain assignment in the caller's own
+# process, so it captures the real owner on both.
+swm_op_acquire() { # serialise the closed check with operation publication
+  local rc=1
+  swm_admission_lock || return 1
+  if [[ ! -e $SWM_ADMISSION_DIR/closed ]]; then
+    swm_op_acquire_open "$1"; rc=$?
+  fi
+  swm_admission_unlock || return 1
+  return "$rc"
+}
+
+swm_op_acquire_open() { # $1 = owner label; admission guard must be held
+  mkdir -p "$SWM_RUN" || return 1
+  local me=${BASHPID:-$$} pid rc=1 guard="${SWM_OP_LOCK}.guard"
+  # Serialize inspection, stale removal and publication, including the empty
+  # interval between creating the file and writing its PID. Never reclaim this
+  # short-lived guard: a killed mutator must fail closed until investigated.
+  mkdir "$guard" 2>/dev/null || return 1
+  if [[ -e $SWM_OP_LOCK || -L $SWM_OP_LOCK ]]; then
+    pid=$(head -1 "$SWM_OP_LOCK" 2>/dev/null | awk '{print $1}')
+    # Empty/malformed records are uncertain, not evidence of a dead owner.
+    if [[ ! $pid =~ ^[1-9][0-9]*$ ]] || kill -0 "$pid" 2>/dev/null; then
+      rmdir "$guard" 2>/dev/null
+      return 1
+    fi
+    if ! rm -f "$SWM_OP_LOCK"; then
+      rmdir "$guard" 2>/dev/null
+      return 1
+    fi
+  fi
+  ( set -o noclobber; printf '%s %s\n' "$me" "$1" >"$SWM_OP_LOCK" ) 2>/dev/null && rc=0
+  rmdir "$guard" 2>/dev/null || return 1
+  return "$rc"
+}
+
+swm_op_release() {
+  # The same guard keeps a checked owner from changing before its unlink.
+  local me=${BASHPID:-$$} owner rc=1 tries=0 guard="${SWM_OP_LOCK}.guard"
+  # A contender may briefly hold the guard while checking our live PID. Give
+  # it time to finish, otherwise a successful operation could strand its lock.
+  # A genuinely abandoned guard still fails closed after a bounded wait.
+  until mkdir "$guard" 2>/dev/null; do
+    tries=$((tries+1))
+    [[ $tries -lt 100 ]] || return 1
+    sleep .01
+  done
+  owner=$(head -1 "$SWM_OP_LOCK" 2>/dev/null | awk '{print $1}')
+  if [[ $owner == "$me" ]]; then
+    rm -f "$SWM_OP_LOCK" && rc=0
+  fi
+  rmdir "$guard" 2>/dev/null || return 1
+  return "$rc"
+}
+
+swm_req_valid_id() { [[ $1 =~ ^swm-[0-9]{9,12}-[0-9a-f]{4}$ ]]; }
+
+swm_req_source() { # $1 = optional caller label -> "ip (label)" | "ip" | "label" | ""
+  # Who asked, for the activity log - never for a decision. The SSH client IP
+  # is the ground truth the transport hands us for free; the label is an
+  # optional courtesy the caller may add and is treated as hostile input
+  # (safe charset, length-capped), because a label a machine typed is not an
+  # identity, only a note.
+  local ip label out
+  ip=${SSH_CONNECTION%% *}
+  ip=$(printf '%s' "$ip" | tr -cd '0-9a-fA-F:.' | cut -c1-45)
+  label=$(printf '%s' "${1:-}" | tr -cd 'A-Za-z0-9 ._-' | cut -c1-40)
+  label=${label#"${label%%[![:space:]]*}"}; label=${label%"${label##*[![:space:]]}"}
+  if [[ -n $ip && -n $label ]]; then out="$ip ($label)"
+  elif [[ -n $ip ]]; then out="$ip"
+  else out="$label"; fi
+  printf '%s' "$out"
+}
+
+swm_req_new_id() {
+  # no $RANDOM: two racing shells can share a seed. /dev/urandom cannot.
+  printf 'swm-%s-%s' "$(swm_now)" "$(head -c2 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+}
+
+swm_req_update() { # $1 id, $2 state, $3 stage, $4 code, $5 message
+  swm_req_valid_id "$1" || return 1
+  mkdir -p "$SWM_REQ_DIR"; chmod 700 "$SWM_REQ_DIR" 2>/dev/null
+  local f="$SWM_REQ_DIR/$1.req" created src worker me=${BASHPID:-$$} owner
+  worker=$(swm_req_field "$1" workerPid)
+  # Only the process actually holding the pipeline may establish provenance.
+  # Accepted requests have no worker yet and may legitimately wait without a lock.
+  if [[ $2 == preparing ]]; then
+    owner=$(head -1 "$SWM_OP_LOCK" 2>/dev/null | awk '{print $1}')
+    [[ $owner == "$me" ]] && worker=$me
+  fi
+  created=$(grep -m1 '^createdAt=' "$f" 2>/dev/null); created=${created#createdAt=}
+  [[ $created =~ ^[0-9]+$ ]] || created=$(swm_now)
+  # source is written once (by request-sleep, via SWM_REQ_SOURCE) and preserved
+  # through every later state change so request-status and the log keep it.
+  src=$(grep -m1 '^source=' "$f" 2>/dev/null); src=${src#source=}
+  [[ -n $src ]] || src=${SWM_REQ_SOURCE:-}
+  {
+    echo "id=$1"
+    echo "action=sleep"
+    echo "state=$2"
+    echo "stage=$3"
+    echo "code=$4"
+    echo "message=$5"
+    echo "source=$src"
+    echo "workerPid=$worker"
+    echo "createdAt=$created"
+    echo "updatedAt=$(swm_now)"
+  } >"$f.tmp" && mv -f "$f.tmp" "$f"
+}
+
+swm_req_done() { # $1 id - the request reached a terminal state
+  swm_req_valid_id "$1" || return 1
+  # One cleaner per id, including reconciliation. Keep the claim until reboot:
+  # a delayed cleaner must never unlink the next request's .active file.
+  mkdir "$SWM_REQ_DIR/.$1.clean" 2>/dev/null || return 1
+  [[ $(cat "$SWM_REQ_DIR/.active" 2>/dev/null) == "$1" ]] && rm -f "$SWM_REQ_DIR/.active"
+}
+
+swm_req_pid_absent() { # rc 0 only with positive evidence of absence
+  [[ $1 =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -0 "$1" 2>/dev/null && return 1
+  # kill failure alone also means permission denied. A successful, non-empty
+  # whole-system process inventory is required; errors fail towards keeping it.
+  local pids pid
+  pids=$(ps -e -o pid= 2>/dev/null) || return 1
+  [[ -n $pids ]] || return 1
+  while read -r pid; do
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ $pid == "$1" ]] && return 1
+  done <<<"$pids"
+  return 0
+}
+
+swm_req_reconcile() { # called only by request acceptance, never read-only verbs
+  local id state worker opid
+  id=$(cat "$SWM_REQ_DIR/.active" 2>/dev/null)
+  swm_req_valid_id "$id" || return 0
+  state=$(swm_req_field "$id" state)
+  case $state in
+    completed|refused|failed) swm_req_done "$id"; return 0 ;;
+    preparing|suspending|post-wake) ;;
+    *) return 0 ;; # queued, unrecognised or incomplete records are not proof of death
+  esac
+  worker=$(swm_req_field "$id" workerPid)
+  swm_req_pid_absent "$worker" || return 0
+  if [[ -e $SWM_OP_LOCK ]]; then
+    opid=$(head -1 "$SWM_OP_LOCK" 2>/dev/null | awk '{print $1}')
+    swm_req_pid_absent "$opid" || return 0
+  fi
+  # Nobody can resume a proven-dead worker. Competing reconcilers and terminal
+  # cleanup must still share a claim before changing the record or pointer.
+  mkdir "$SWM_REQ_DIR/.$id.clean" 2>/dev/null || return 0
+  [[ $(cat "$SWM_REQ_DIR/.active" 2>/dev/null) == "$id" ]] || return 0
+  swm_req_update "$id" failed reconcile worker_lost "The sleep worker ended before recording an outcome" || return 0
+  rm -f "$SWM_REQ_DIR/.active"
+}
+
+swm_req_field() { # $1 id, $2 key
+  local v; v=$(grep -m1 "^$2=" "$SWM_REQ_DIR/$1.req" 2>/dev/null); printf '%s' "${v#*=}"
+}
+
+swm_req_pending() {
+  # The queued request the daemon should service, if any. The file is the
+  # source of truth; the USR1 kick only shortens the wait for it.
+  local id; id=$(cat "$SWM_REQ_DIR/.active" 2>/dev/null)
+  [[ -n $id ]] && swm_req_valid_id "$id" || return 1
+  [[ $(swm_req_field "$id" state) == accepted ]] || return 1
+  printf '%s' "$id"
+}
+
+swm_req_prune() {
+  # bounded history: requests are diagnostics, not records
+  local f n=0
+  for f in $(ls -t "$SWM_REQ_DIR"/*.req 2>/dev/null); do
+    n=$((n + 1))
+    [[ $n -gt 20 ]] && rm -f "$f"
+  done
+}
+
+swm_hard_refusals() { # $1 = "integration" to include the inhibit -> rc 1 + "code<TAB>reason"
+  # The non-overridable set. Everything else is a warning an explicit human
+  # request may push past; these four are not, because each one is either
+  # data loss (parity), a wedged kernel (pools), a policy the user wrote
+  # (VMs), or an instruction another surface gave and this one must not
+  # silently cancel (inhibit - integration path only; the web button shows
+  # the inhibit on the same screen as its release button).
+  local reason
+  if ! reason=$(swm_gate_parity); then printf 'parity_active\t%s' "$reason"; return 1; fi
+  if ! reason=$(swm_gate_pools);  then printf 'pool_unsafe\t%s' "$reason"; return 1; fi
+  if ! reason=$(swm_gate_vms);    then printf 'vm_policy\t%s' "$reason"; return 1; fi
+  if [[ $1 == integration ]] && ! reason=$(swm_gate_inhibit); then
+    printf 'inhibit_active\t%s' "$reason"; return 1
+  fi
+  return 0
+}
+
+SWM_EXEC_MSG=""
+swm_execute_sleep() { # $1 action, $2 request id or "", $3 auto or "" -> 0 slept, 1 aborted, 2 powered off
+  # The caller holds the operation lock. Automatic, web and integration
+  # requests share preparation, final safety checks and restoration here.
+  local action=$1 rid=$2 context=${3:-} veto hard reason boundary_blocked=no
+  SWM_EXEC_MSG=""
+  [[ -n $rid ]] && swm_req_update "$rid" preparing prepare "" "Preparing the server for sleep"
+  if ! veto=$(swm_pre_sleep "$action"); then
+    swm_log "sleep vetoed by: $veto"
+    swm_history "veto: $veto"
+    [[ $swm_notify != off ]] && swm_notify "Sleep cancelled" "Stage failed: $veto"
+    SWM_EXEC_MSG=$veto
+    [[ -n $rid ]] && { swm_req_update "$rid" failed prepare veto "Preparation was vetoed: $veto"; swm_req_done "$rid"; }
+    return 1
+  fi
+  # The final safe-boundary recheck: preparation scripts can take many
+  # minutes, and a parity check or a pool failure that began during them must
+  # stop the suspend even though every check passed at acceptance.
+  if ! hard=$(swm_hard_refusals "$([[ -n $rid ]] && echo integration)"); then
+    boundary_blocked=yes
+  elif [[ $context == auto ]]; then
+    # Automatic preparation must not outlive its permission or change action.
+    # Refuse rather than use an action whose preparation has not run.
+    if ! reason=$(swm_gate_inhibit); then
+      hard=$'inhibit_active\t'"$reason"
+      boundary_blocked=yes
+    else
+      swm_window_now
+      if [[ $SWM_WIN_OPEN != yes ]]; then
+        hard=$'schedule_closed\tThe automatic sleep window has closed'
+        boundary_blocked=yes
+      elif [[ $SWM_WIN_ACTION != "$action" ]]; then
+        hard=$'schedule_changed\tThe automatic sleep window action has changed'
+        boundary_blocked=yes
+      fi
+    fi
+  fi
+  # TERM may arrive during preparation or any of the checks above. Every
+  # origin must restore rather than enter suspend while this process stops.
+  # A replaced daemon may also resume from a stuck stage without seeing TERM.
+  if [[ $SWM_STOP -eq 1 ]]; then
+    hard=$'stopping\tThe sleep worker is stopping'
+    boundary_blocked=yes
+  elif [[ ${SWM_DAEMON:-0} == 1 && $(head -1 "$SWM_LOCK" 2>/dev/null) != "$BASHPID" ]]; then
+    hard=$'daemon_replaced\tAnother daemon has taken over'
+    boundary_blocked=yes
+  fi
+  if [[ $boundary_blocked == yes ]]; then
+    local hcode=${hard%%$'\t'*} hreason=${hard#*$'\t'}
+    [[ $swm_gpuFix == yes ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
+    swm_vms_restore
+    swm_log "sleep stopped at the final check: $hreason"
+    swm_history "veto: $hreason"
+    [[ $swm_notify != off ]] && swm_notify "Sleep cancelled" "$hreason"
+    SWM_EXEC_MSG=$hreason
+    [[ -n $rid ]] && { swm_req_update "$rid" failed boundary "$hcode" "Stopped before suspend: $hreason"; swm_req_done "$rid"; }
+    return 1
+  fi
+  [[ $swm_notify == both ]] && swm_notify "Going to sleep" "Idle conditions met"
+  local SWM_SLEEP_BY=""
+  [[ -n $rid ]] && SWM_SLEEP_BY=$(swm_req_field "$rid" source)
+  [[ -n $rid ]] && swm_req_update "$rid" suspending suspend "" "Entering suspend now - the server will drop off the network"
+  if swm_do_suspend "$action"; then
+    echo "$(swm_now)" >"$SWM_RUN/last.suspend"
+    if [[ $action == shutdown ]]; then sleep 300; return 2; fi
+    [[ -n $rid ]] && swm_req_update "$rid" post-wake restore "" "Awake again - restoring services"
+    swm_post_wake
+    [[ -n $rid ]] && { swm_req_update "$rid" completed done "" "Sleep completed; the server is awake"; swm_req_done "$rid"; }
+    return 0
+  else
+    local suspend_rc=$?
+  fi
+  # The suspend was refused after the pre-sleep stages had already paused VMs
+  # and unloaded the GPU driver. Nothing else puts those back, so run the
+  # restore side now, then hold off rather than retrying every cycle on a
+  # machine that cannot suspend.
+  [[ $swm_gpuFix == yes ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
+  swm_vms_restore
+  if [[ $suspend_rc -eq 3 ]]; then
+    SWM_EXEC_MSG="The sleep worker is stopping"
+    swm_log "sleep stopped at the power boundary: $SWM_EXEC_MSG"
+    swm_history "veto: $SWM_EXEC_MSG"
+    swm_trace_mark refused "" stopping
+    swm_trace_flush
+    [[ -n $rid ]] && { swm_req_update "$rid" failed boundary stopping "$SWM_EXEC_MSG"; swm_req_done "$rid"; }
+    return 1
+  fi
+  swm_inhibit_set 30
+  local why; why=$(cut -d' ' -f2- "$SWM_RUN/lastfail" 2>/dev/null)
+  SWM_EXEC_MSG=${why:-the kernel refused to suspend}
+  [[ -n $rid ]] && { swm_req_update "$rid" failed suspend kernel_refused "$SWM_EXEC_MSG"; swm_req_done "$rid"; }
+  return 1
+}
+
+swm_service_request() {
+  # Executes the queued desktop request, if one exists and the pipeline is
+  # free. Runs regardless of schedule, countdown and monitor mode: an explicit
+  # request is a human standing at another machine, not a condition.
+  local rid; rid=$(swm_req_pending) || return 0
+  # A sleep that completed after this request was accepted already satisfied
+  # it - servicing it now would re-suspend a server somebody just woke.
+  local last created
+  last=$(cat "$SWM_RUN/last.suspend" 2>/dev/null)
+  created=$(swm_req_field "$rid" createdAt)
+  if [[ $last =~ ^[0-9]+$ && $created =~ ^[0-9]+$ && $last -gt $created ]]; then
+    swm_req_update "$rid" completed done "" "Satisfied by a sleep that was already in progress"
+    swm_req_done "$rid"
+    return 0
+  fi
+  local hard
+  if ! hard=$(swm_hard_refusals integration); then
+    swm_req_update "$rid" refused accept "${hard%%$'\t'*}" "${hard#*$'\t'}"
+    swm_req_done "$rid"
+    return 0
+  fi
+  swm_op_acquire request || return 0     # busy: the request stays queued
+  swm_execute_sleep sleep "$rid"
+  swm_op_release
+  swm_timer_after_wake
+  return 0
+}
+
+swm_main_loop() {
+  trap swm_request_stop TERM INT
+  SWM_DAEMON=1
+  # Write our own pid over the lock - the same value the parent writes with
+  # $!, so whichever lands second changes nothing, and there is no window
+  # where the loop below reads the parent's pid and mistakes itself for stale.
+  echo "$BASHPID" >"$SWM_LOCK" 2>/dev/null
+  swm_load_config
+  swm_window_now
+  # The run dir is tmpfs and survives a daemon restart, so a result left by a
+  # previous run would be read as this run's and acted on immediately. Start
+  # from a clean slate, and stop anything the previous daemon left running.
+  swm_us_abandon
+  rm -f "$SWM_RUN"/prep.rc "$SWM_RUN"/prep.failed "$SWM_RUN"/prep.missing "$SWM_RUN"/prep.current \
+        "$SWM_RUN"/net.hist "$SWM_RUN"/net.kbs "$SWM_RUN"/net.dirty "$SWM_RUN"/netfloor.csv
+  # The operation lock is not daemon scratch state: a detached manual or
+  # integration worker can still own it. Leave it to swm_op_acquire, which
+  # checks the owner before reclaiming a stale lock.
+  # Arm wake-on-LAN now rather than waiting for the first sleep. Somebody who
+  # switches the service on and then pulls the power, or tests a magic packet
+  # before any sleep has happened, should find it already works. It is applied
+  # again before each sleep because ethtool's setting is a driver flag rather
+  # than stored configuration, and several drivers clear it on a link change or
+  # across a resume.
+  swm_set_wol
+  SWM_TIMER=$SWM_WIN_IDLE
+  swm_log "sleepwake $version started (idle ${swm_idleMinutes}m, mode $swm_service)"
+  # Continue only while the lock still names THIS process, not merely while a
+  # lock exists. A daemon can spend minutes wedged in the kernel - a suspended
+  # ZFS pool turns the suspend's own sync() into an unkillable wait - and
+  # outlive its replacement: stop's kill -9 cannot touch a D-state process, so
+  # a new daemon starts, and when the old one finally unwedges, an
+  # existence-only check would let two suspend loops run over one machine.
+  # A desktop request arrives as a file plus a USR1 kick; the trap interrupts
+  # the backgrounded minute wait so the request is picked up promptly, and the
+  # file remains the source of truth so a coalesced signal cannot lose one.
+  trap 'SWM_KICK=1' USR1
+  while [[ $(head -1 "$SWM_LOCK" 2>/dev/null) == "$BASHPID" && $SWM_STOP -eq 0 ]]; do
+    SWM_KICK=0
+    swm_service_request
+    swm_cycle
+    if [[ $SWM_ACTION == sleep ]]; then
+      if swm_monitoring; then
+        swm_monitor_act
+        SWM_TIMER=$SWM_WIN_IDLE
+      else
+        # The window in force says what going down means here. With no
+        # per-window action it uses the global Execute function setting.
+        local autoact=$SWM_WIN_ACTION
+        if swm_op_acquire auto; then
+          swm_execute_sleep "$autoact" "" auto; local xrc=$?
+          swm_op_release
+          [[ $xrc -eq 2 ]] && break
+        fi
+        swm_timer_after_wake
+      fi
+    fi
+    [[ $SWM_STOP -eq 1 ]] && break
+    # backgrounded so a stop signal interrupts the wait instead of sitting out
+    # the remainder of the minute
+    sleep 60 & SWM_SLEEP_PID=$!
+    wait $SWM_SLEEP_PID 2>/dev/null
+    SWM_SLEEP_PID=
+  done
+  swm_log "sleepwake stopped"
+}
+
+swm_ready_json() {
+  # Read-only capability report for the UI. Everything here is about whether
+  # this machine can sleep and, more importantly, come back.
+  # The checks are listed in the order the questions come up: can it sleep,
+  # will it come back, will the hardware survive it, is the plugin set up to
+  # do it, and finally the shutdown case, which only matters to some people.
+  # The Status page shows them in this order.
+  local out="" ms rtc wol n legacy=no
+  swm_ready_add() { # id state title detail
+    out+="{\"id\":\"$1\",\"state\":\"$2\",\"title\":\"$(swm_json_escape "$3")\",\"detail\":\"$(swm_json_escape "$4")\"},"
+  }
+
+  ms=$(cat "$SWM_SYS/power/mem_sleep" 2>/dev/null)
+  if [[ $ms == *"[deep]"* ]]; then
+    swm_ready_add s3 ok "This server can properly sleep" "It supports true suspend-to-RAM: everything stays in memory, and it wakes in a couple of seconds with your containers and VMs exactly as you left them."
+  elif [[ $ms == *deep* ]]; then
+    swm_ready_add s3 warn "This server can sleep, but is set to a lighter mode" "The board supports proper suspend-to-RAM, but is currently set to a light standby instead, which saves much less power."
+  else
+    swm_ready_add s3 fail "This server cannot really sleep" "The motherboard is only offering a light standby, not true suspend-to-RAM. Sleeping will barely reduce the power drawn and the fans may keep spinning. In the BIOS, under Power Management, look for an option called Suspend to RAM, ACPI Sleep State or S3 and enable it."
+  fi
+
+  local rtcwk
+  rtcwk=$(cat "$SWM_SYS/class/rtc/rtc0/device/power/wakeup" 2>/dev/null)
+  if [[ ! -e $SWM_SYS/class/rtc/rtc0/wakealarm ]]; then
+    swm_ready_add rtc warn "It cannot wake itself up" "No wake alarm was found on the hardware clock, so wake times and the safety net cannot work. Look in the BIOS for Wake on RTC or Resume by Alarm."
+  elif [[ $rtcwk == disabled ]]; then
+    # the alarm can be written, but the kernel will not act on it when it fires
+    swm_ready_add rtc fail "The wake alarm is not armed" "The hardware clock accepts an alarm, but it is switched off as a wake source, so the alarm will not bring the server back. Look for a wake-on-RTC option in the BIOS, and for an ErP or EuP power-saving option that disables it."
+  else
+    swm_ready_add rtc ok "It can wake itself up" "Its built-in clock can switch the machine back on at a time you choose. This is what makes your wake times, and the safety net, work."
+  fi
+
+  # A port can wake the server when it has a cable, the card is set to wake on
+  # a magic packet, and the kernel has it armed as a wake source. ethtool only
+  # says the card WILL emit a wake: a card with "Wake-on: g" but power/wakeup
+  # disabled stays asleep, so both have to be true. The packet must be sent to
+  # the address of a port that can wake it, so the addresses are named.
+  local wolready="" wolports="" wolunarmed="" woloff="" wolcold="" armed
+  for n in $(swm_wol_ports); do
+    # leading whitespace then anchored: an unanchored match also hits the
+    # indented "Supports Wake-on:" line ethtool prints just above this one
+    wol=$(ethtool "$n" 2>/dev/null | awk -F': ' '/^[[:space:]]*Wake-on:/{print $2; exit}')
+    armed=yes
+    [[ $(cat "$SWM_SYS/class/net/$n/device/power/wakeup" 2>/dev/null) == disabled ]] && armed=no
+    if ! swm_port_cabled "$n"; then
+      [[ $wol == *g* && $armed == yes ]] && wolcold+="$n, "
+      continue
+    fi
+    if [[ $wol != *g* ]]; then
+      woloff+="$(swm_port_label "$n"), "
+    elif [[ $armed == no ]]; then
+      wolunarmed+="$(swm_port_label "$n"), "
+    else
+      wolready+="$(swm_port_label "$n"), "; wolports+="$n "
+    fi
+  done
+  wolready=${wolready%, }; wolunarmed=${wolunarmed%, }; woloff=${woloff%, }; wolcold=${wolcold%, }
+  local wolnote=""
+  [[ -n $wolcold ]] && wolnote=" $wolcold is set up to wake it but has no cable plugged in."
+  if [[ -n $wolready ]]; then
+    local wolnot="$wolunarmed${wolunarmed:+${woloff:+, }}$woloff"
+    swm_ready_add wol ok "You can wake it from another device" \
+      "A \"magic packet\" sent from a phone or PC on your network will switch it back on. Send it to the address of a port that is ready: $wolready.${wolnot:+ A packet sent to $wolnot will not wake it.}"
+  elif [[ -n $wolunarmed ]]; then
+    swm_ready_add wolarm fail "Wake-on-LAN is set but not armed" \
+      "Magic packet is enabled on $wolunarmed, but the kernel has it switched off as a wake source, so a packet will not start the server. This is usually an ErP or EuP power-saving option in the BIOS, or a card in a slot that cannot wake the board.$wolnote"
+  else
+    swm_ready_add wol warn "Nothing can wake it over the network" \
+      "You will not be able to switch this server on from another device. Tick magic packet under Wake-on-LAN in the Advanced settings, and enable Wake on LAN in the BIOS.$wolnote"
+  fi
+
+  # A host-owned NVIDIA card is the one piece of hardware that routinely does
+  # not survive suspend: the machine wakes, the driver is wedged, and every
+  # container using the card is blind until a reboot. Passthrough cards are
+  # left out here - the VM section owns those, and its passthrough VMs default
+  # to blocking sleep.
+  local gpci gstate gname ghosts=""
+  while IFS=$'\t' read -r gpci gstate gname; do
+    [[ $gstate == host ]] && ghosts+="$gname, "
+  done <<EOF
+$(swm_gpus)
+EOF
+  ghosts=${ghosts%, }
+  if [[ -n $ghosts ]]; then
+    if [[ $swm_gpuFix == yes ]]; then
+      swm_ready_add gpu ok "The graphics card will be handled around sleep" "$ghosts is using the NVIDIA driver, and the sleep fix will unload it before sleeping and bring it back afterwards, restarting the containers that use it."
+    else
+      swm_ready_add gpu warn "The graphics card may not survive sleep" "$ghosts is using the NVIDIA driver, and an NVIDIA card usually comes back broken from suspend: the driver hangs and containers lose the card until you reboot. Turn on NVIDIA GPU sleep fix under Actions before sleep."
+    fi
+  fi
+
+  [[ -e /var/log/plugins/dynamix.s3.sleep.plg || -e /boot/config/plugins/dynamix.s3.sleep.plg ]] && legacy=yes
+  # only worth a line when it IS installed - "no conflicting plugin" is noise
+  if [[ $legacy == yes ]]; then
+    swm_ready_add legacy fail "The old S3 Sleep plugin is still installed" "Sleep & Wake Manager will not start until it is removed."
+  fi
+
+  if [[ $swm_service == 0 ]]; then
+    swm_ready_add service warn "The service is disabled" "Set Execute function to Sleep or Shutdown to run automatically."
+  elif [[ -f $SWM_LOCK ]] && kill -0 "$(head -1 "$SWM_LOCK" 2>/dev/null)" 2>/dev/null; then
+    swm_ready_add service ok "The service is running" "Conditions are being checked every minute."
+  else
+    swm_ready_add service warn "The service is not running" "It starts with the array; start the array or press Apply in Settings."
+  fi
+
+  # Unraid mounts /run noexec, and a script staged on a noexec filesystem fails
+  # with rc 126 no matter how right its permissions look - which reads to a user
+  # as "my script is broken" rather than "it was never allowed to run".
+  if [[ -n $swm_preScript$swm_postScript$swm_preUserScripts$swm_postUserScripts ]]; then
+    mkdir -p "$SWM_EXEC" 2>/dev/null
+    ( printf '#!/bin/bash\nexit 0\n' >"$SWM_EXEC/.exectest" ) 2>/dev/null
+    chmod 755 "$SWM_EXEC/.exectest" 2>/dev/null
+    # nothing to say when it works - the path is our own plumbing. It matters
+    # only when the staging directory refuses to execute, which turns every
+    # custom script into a bare "rc 126" with no explanation.
+    if ! "$SWM_EXEC/.exectest" 2>/dev/null; then
+      swm_ready_add scripts fail "Your scripts cannot be run" "$SWM_EXEC will not allow a program to run from it, so any custom or user script will fail with a permission error. It is usually mounted noexec."
+    fi
+    rm -f "$SWM_EXEC/.exectest"
+  fi
+
+  if [[ -n $swm_preScript && $swm_preFailMode == cancel ]]; then
+    swm_ready_add script warn "A pre-sleep script can cancel sleep" "Your script must exit successfully or sleep is cancelled. That is the safe default - change it under Actions before sleep if you would rather sleep anyway."
+  fi
+
+  # Can it come back from a FULL power-off, not just from sleep? ACPI declares,
+  # per device, the deepest state it can wake the machine from. S4 or S5 means
+  # the port stays alive with the main power off, which is what a wake from
+  # shutdown needs. This is a strong hint rather than proof: waking from S5 is
+  # largely motherboard firmware, outside what ACPI reports - so it is phrased
+  # as "should work, worth testing" and never as a red cross.
+  local deepest="" st
+  for n in ${wolports:-$(swm_wol_ports)}; do
+    local pci
+    pci=$(basename "$(readlink -f "$SWM_SYS/class/net/$n/device" 2>/dev/null)" 2>/dev/null)
+    [[ -n $pci ]] || continue
+    st=$(awk -v p="$pci" '$4 ~ p {print $2; exit}' "$SWM_ACPI_WAKEUP" 2>/dev/null)
+    case $st in S5) deepest=S5 ;; S4) [[ $deepest == S5 ]] || deepest=S4 ;; esac
+  done
+  # Two separate mechanisms can start a powered-off machine, and the one people
+  # actually want - a timed wake - is the one we can say least about. The clock
+  # is not an ACPI wake device on most boards (rtc_cmos drives the CMOS alarm
+  # directly), so it is absent from the table here even on hardware where timed
+  # wake demonstrably works. Hence: describe both, promise neither.
+  local netbit sdstate
+  if [[ -n $deepest ]]; then
+    sdstate=ok
+    netbit="Your network ports do report that they stay alive with the power off ($deepest), so waking it with a magic packet looks promising."
+  else
+    sdstate=warn
+    netbit="Your board does not report its network ports as wake sources with the power off, so a magic packet may not start it."
+  fi
+  swm_ready_add shutdown "$sdstate" "If you shut it down instead, it should still come back" \
+    "Two things can start a server that is fully powered off: the built-in clock, at a time you set, and a magic packet over the network. The clock alarm is set exactly the same way whether this server sleeps or shuts down - but whether the motherboard acts on it with the power off is a BIOS setting, and one we cannot read from here. Look for Wake on RTC, RTC Alarm Power On or Resume by Alarm. $netbit Only a real shutdown proves either of them, so it is worth testing once. If it does not come back, the usual culprit is an ErP or EuP power-saving option in the BIOS: it cuts the standby power that both the clock and the network port need, and turning it off fixes both at once."
+
+  echo "{\"checks\":[${out%,}]}"
+}
+
+# --- the desktop integration contract (schema 1) ----------------------------
+# Machine-readable verbs for a remote controller over SSH. One JSON object on
+# stdout, diagnostics to stderr, stable codes, versioned schema. The web
+# button and the daemon use the same coordinator underneath, so this surface
+# adds no second pipeline - only a second doorway.
+
+SWM_SCHEMA=1
+
+swm_int_json() { # $1 command, $2 body (already-formed JSON fields)
+  printf '{"schemaVersion":%s,"command":"%s",%s}\n' "$SWM_SCHEMA" "$1" "$2"
+}
+
+swm_int_error() { # $1 command, $2 code, $3 message, $4 retryable, $5 exit code
+  swm_int_json "$1" "\"ok\":false,\"error\":{\"code\":\"$2\",\"message\":\"$(swm_json_escape "$3")\",\"retryable\":$4}"
+  exit "$5"
+}
+
+swm_int_quality() {
+  local ms; ms=$(cat "$SWM_SYS/power/mem_sleep" 2>/dev/null)
+  case $ms in
+    *"[deep]"*)   echo deep ;;
+    *"[s2idle]"*) echo s2idle ;;
+    *)            echo unknown ;;
+  esac
+}
+
+swm_int_info() {
+  local mode running=false msleep=false
+  case $swm_service in 1) mode=sleep ;; 2) mode=shutdown ;; 3) mode=monitor ;; *) mode=off ;; esac
+  local pid; pid=$(head -1 "$SWM_LOCK" 2>/dev/null)
+  [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null && running=true
+  grep -qw mem "$SWM_SYS/power/state" 2>/dev/null && msleep=true
+  swm_int_json info "\"ok\":true,\"plugin\":{\"id\":\"sleep.wake.manager\",\"version\":\"$(swm_json_escape "$version")\"},\"automaticMode\":\"$mode\",\"daemonRunning\":$running,\"sleepQuality\":\"$(swm_int_quality)\",\"capabilities\":{\"manualSleep\":$msleep,\"manualShutdown\":false,\"preflight\":true,\"asynchronousRequests\":true,\"status\":true},\"schedule\":$(swm_int_schedule_json)"
+}
+
+swm_int_schedule_json() {
+  # The schedule from the cfg alone, so it works with the daemon stopped and
+  # info keeps its property of being safe whenever the server answers.
+  local cur=none allowed=false nextAt=null nextAct=none wakes=false n
+  swm_window_now
+  [[ $SWM_WIN_OPEN == yes ]] && allowed=true
+  if [[ $SWM_WIN_OPEN == yes ]] && [[ $swm_service == 1 || $swm_service == 2 ]]; then cur=$SWM_WIN_ACTION; fi
+  n=$(swm_schedule_next)
+  if [[ -n $n && $n != always ]]; then
+    set -- $n
+    nextAt=$1; [[ $2 == open ]] && nextAct=$3
+  fi
+  [[ -n $(swm_switchover_next) ]] && wakes=true
+  printf '{"currentAction":"%s","allowedNow":%s,"nextChangeAt":%s,"nextAction":"%s","wakesToShutDown":%s}' "$cur" "$allowed" "$nextAt" "$nextAct" "$wakes"
+}
+
+swm_jstr() { # $1 json, $2 key -> the FIRST occurrence's string value, still JSON-escaped (the checks array repeats "state")
+  # Escape-aware: a value may carry \" from swm_json_escape, and stopping at
+  # the first quote would truncate it and corrupt the reply it is embedded in.
+  printf '%s' "$1" | grep -oE "\"$2\":\"([^\"\\\\]|\\\\.)*\"" | head -1 | sed -E 's/^"[^"]*":"//; s/"$//'
+}
+swm_jnum() { # $1 json, $2 key -> the first occurrence's bare number
+  printf '%s' "$1" | grep -o "\"$2\":[0-9][0-9]*" | head -1 | sed 's/^.*://'
+}
+
+swm_int_wake_label() { # $1 raw label -> words a person can read
+  case $1 in
+    "$SWM_SAFETY_LABEL") printf 'safety net' ;;
+    "$SWM_SWITCHOVER_LABEL") printf 'to shut down' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+swm_int_status() {
+  # The live countdown for a server row. Reads the daemon's own status.json
+  # rather than evaluating anything, so it costs nothing and cannot disagree
+  # with the Status tab.
+  local pid running=false; pid=$(head -1 "$SWM_LOCK" 2>/dev/null)
+  [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null && running=true
+  local sched; sched=$(swm_int_schedule_json)
+  if [[ $running != true || ! -s $SWM_RUN/status.json ]]; then
+    swm_int_json status "\"ok\":true,\"daemonRunning\":$running,\"state\":\"stopped\",\"action\":null,\"countdownMinutes\":null,\"holdReason\":null,\"nextWake\":null,\"schedule\":$sched"
+    return 0
+  fi
+  local j st act timer hold nw nwl cd=null nwj=null
+  j=$(cat "$SWM_RUN/status.json")
+  st=$(swm_jstr "$j" state); act=$(swm_jstr "$j" action); timer=$(swm_jnum "$j" timer)
+  hold=$(swm_jstr "$j" hold); nw=$(swm_jstr "$j" nextWake); nwl=$(swm_jstr "$j" nextWakeLabel)
+  case $st in counting|waiting|blocked|preparing) ;; *) st=waiting ;; esac
+  [[ $st == counting && $timer =~ ^[0-9]+$ ]] && cd=$timer
+  [[ -n $act ]] || act=none
+  [[ $nw =~ ^[0-9]+$ ]] && nwj="{\"at\":$nw,\"label\":\"$(swm_int_wake_label "$nwl")\"}"
+  swm_int_json status "\"ok\":true,\"daemonRunning\":true,\"state\":\"$st\",\"action\":\"$act\",\"countdownMinutes\":$cd,\"holdReason\":\"$hold\",\"nextWake\":$nwj,\"schedule\":$sched"
+}
+
+swm_int_overridable() { # $1 check name -> the word true or false
+  case $1 in parity|pools|vms|inhibit) echo false ;; *) echo true ;; esac
+}
+
+swm_int_preflight() {
+  swm_eval_checks observe || true
+  local checks="" name kind state reason ovr refused=0 warned=0 c
+  # Walk the same JSON the daemon already builds - one evaluator, two shapes.
+  # The fields are ours and swm_eval_checks writes them in fixed order, so
+  # this parse cannot meet anything it did not itself produce.
+  while IFS= read -r c; do
+    name=$(printf '%s' "$c" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+    kind=$(printf '%s' "$c" | sed -n 's/.*"kind":"\([^"]*\)".*/\1/p')
+    state=$(printf '%s' "$c" | sed -n 's/.*"state":"\([^"]*\)".*/\1/p')
+    reason=$(printf '%s' "$c" | sed -n 's/.*"reason":"\(.*\)"}.*/\1/p')
+    [[ -n $name ]] || continue
+    ovr=$(swm_int_overridable "$name")
+    if [[ $state != ok ]]; then
+      if [[ $ovr == false ]]; then refused=1; else warned=1; fi
+    fi
+    checks+="{\"id\":\"$name\",\"kind\":\"$kind\",\"state\":\"$state\",\"reason\":\"$reason\",\"overridable\":$ovr},"
+  done <<EOF
+$(printf '%s' "$SWM_CHECKS_JSON" | tr '}' '\n' | sed 's/$/}/' | grep '"name"')
+EOF
+  local busy=false
+  if [[ -f $SWM_OP_LOCK ]] || [[ -n $(cat "$SWM_REQ_DIR/.active" 2>/dev/null) ]]; then
+    local opid; opid=$(head -1 "$SWM_OP_LOCK" 2>/dev/null | awk '{print $1}')
+    if [[ -n $opid ]] && kill -0 "$opid" 2>/dev/null; then busy=true; refused=1; fi
+    [[ -n $(swm_req_pending 2>/dev/null) ]] && { busy=true; refused=1; }
+  fi
+  local decision=ready
+  [[ $warned -eq 1 ]] && decision=warning
+  [[ $refused -eq 1 ]] && decision=refused
+  swm_int_json preflight "\"ok\":true,\"requestedAction\":\"sleep\",\"decision\":\"$decision\",\"operationInProgress\":$busy,\"checks\":[${checks%,}]"
+}
+
+swm_int_request_sleep() { # $1 = optional caller label
+  local SWM_REQ_SOURCE; SWM_REQ_SOURCE=$(swm_req_source "${1:-}")
+  grep -qw mem "$SWM_SYS/power/state" 2>/dev/null || \
+    swm_int_error request-sleep not_supported "This kernel does not offer suspend-to-RAM." false 5
+  mkdir -p "$SWM_REQ_DIR"; chmod 700 "$SWM_REQ_DIR" 2>/dev/null
+  swm_req_reconcile
+  # An incomplete record may be another accepting caller between its exclusive
+  # pointer creation and record write. Only proven terminal/orphan cleanup above
+  # may remove it; absence of an operation lock is not proof of abandonment.
+  if [[ -e $SWM_REQ_DIR/.active ]]; then
+    swm_int_error request-sleep operation_in_progress "A sleep operation is already being prepared." true 4
+  fi
+  local id; id=$(swm_req_new_id)
+  if ! ( set -o noclobber; echo "$id" >"$SWM_REQ_DIR/.active" ) 2>/dev/null; then
+    swm_int_error request-sleep operation_in_progress "A sleep operation is already being prepared." true 4
+  fi
+  # The pipeline itself busy (the daemon's own countdown got there first)?
+  local opid; opid=$(head -1 "$SWM_OP_LOCK" 2>/dev/null | awk '{print $1}')
+  if [[ -n $opid ]] && kill -0 "$opid" 2>/dev/null; then
+    rm -f "$SWM_REQ_DIR/.active"
+    swm_int_error request-sleep operation_in_progress "An automatic sleep operation is already running." true 4
+  fi
+  local hard
+  if ! hard=$(swm_hard_refusals integration); then
+    rm -f "$SWM_REQ_DIR/.active"
+    swm_int_error request-sleep "${hard%%$'\t'*}" "${hard#*$'\t'}" true 5
+  fi
+  swm_req_update "$id" accepted accept "" "Request accepted"
+  echo "$id" >"$SWM_REQ_DIR/.latest"
+  swm_req_prune
+  local dpid; dpid=$(head -1 "$SWM_LOCK" 2>/dev/null)
+  if [[ -n $dpid ]] && kill -0 "$dpid" 2>/dev/null; then
+    kill -USR1 "$dpid" 2>/dev/null
+  else
+    # No daemon: a coordinated one-shot worker, fully detached so the SSH
+    # session that asked is free to leave.
+    setsid "$SWM_SCRIPTS/sleepwake" __integration-worker "$id" </dev/null >/dev/null 2>&1 &
+    disown %% 2>/dev/null
+  fi
+  swm_int_json request-sleep "\"ok\":true,\"accepted\":true,\"requestId\":\"$id\",\"action\":\"sleep\",\"state\":\"accepted\""
+}
+
+swm_int_request_status() { # $1 id or "latest"
+  local id=$1
+  if [[ $id == latest ]]; then
+    id=$(cat "$SWM_REQ_DIR/.latest" 2>/dev/null)
+    [[ -n $id ]] || swm_int_error request-status request_not_found "No request has been recorded." false 0
+  fi
+  swm_req_valid_id "$id" || swm_int_error request-status invalid_request "Request IDs look like swm-<epoch>-<hex>." false 2
+  [[ -f $SWM_REQ_DIR/$id.req ]] || swm_int_error request-status request_not_found "No such request is retained." false 0
+  local st stage code msg created updated
+  st=$(swm_req_field "$id" state); stage=$(swm_req_field "$id" stage)
+  code=$(swm_req_field "$id" code); msg=$(swm_req_field "$id" message)
+  created=$(swm_req_field "$id" createdAt); updated=$(swm_req_field "$id" updatedAt)
+  local extra=""
+  [[ -n $code ]] && extra=",\"code\":\"$(swm_json_escape "$code")\""
+  local source; source=$(swm_req_field "$id" source)
+  swm_int_json request-status "\"ok\":true,\"request\":{\"id\":\"$id\",\"action\":\"sleep\",\"state\":\"$(swm_json_escape "$st")\",\"source\":\"$(swm_json_escape "$source")\",\"createdAt\":${created:-0},\"updatedAt\":${updated:-0},\"stage\":\"$(swm_json_escape "$stage")\",\"message\":\"$(swm_json_escape "$msg")\"$extra}"
+}
+
+[[ ${SWM_LIB:-0} == 1 ]] && return 0
+# Admit before config loading, monitor recording, request creation or startup.
+# Readers live for the whole process, including restoration. Stop is deliberately
+# not admitted: removal must be able to stop and restore an existing daemon.
+case "$1 ${2:-}" in
+  'start '*|'sleep-now '*|'__integration-worker '*|'inhibit '*|'integration request-sleep')
+    if ! swm_admit; then
+      if [[ $1 == integration ]]; then
+        swm_int_error request-sleep maintenance "The plugin is being removed. Reinstall it before requesting sleep." true 4
+      fi
+      echo "Command refused: plugin removal is in progress. Reinstall the plugin to enable it again." >&2
+      exit 1
+    fi ;;
+esac
+case "$1" in
+  maintenance) swm_maintenance "${2:-}" "${3:-}"; exit $? ;;
+  start)
+    mkdir -p "$SWM_RUN"
+    # O_EXCL create: two racing starts (e.g. an array event and a UI action)
+    # must not both get through and run two suspend loops over one machine
+    if ! ( set -o noclobber; echo $$ >"$SWM_LOCK" ) 2>/dev/null; then
+      swm_lockpid=$(head -1 "$SWM_LOCK" 2>/dev/null)
+      if [[ -n $swm_lockpid ]] && kill -0 "$swm_lockpid" 2>/dev/null; then
+        echo "sleepwake already running"; exit 1
+      fi
+      rm -f "$SWM_LOCK"
+      ( set -o noclobber; echo $$ >"$SWM_LOCK" ) 2>/dev/null || { echo "could not acquire lock"; exit 1; }
+    fi
+    if [[ -e /var/log/plugins/dynamix.s3.sleep.plg || -e /boot/config/plugins/dynamix.s3.sleep.plg ]] \
+       || pgrep -f 'dynamix.s3.sleep/scripts/s3_slee[p]' >/dev/null 2>&1; then
+      echo "refusing to start: Dynamix S3 Sleep is still installed - remove it first"
+      logger -t sleepwake "refusing to start: Dynamix S3 Sleep is still installed"
+      exit 1
+    fi
+    swm_admission_lock || exit 1
+    if [[ -e $SWM_ADMISSION_DIR/closed ]]; then
+      swm_admission_unlock; exit 1
+    fi
+    ( swm_admit || exit 1; swm_main_loop ) </dev/null >/dev/null 2>&1 &
+    swm_child=$!
+    echo "$swm_child" >"$SWM_ADMISSION_DIR/reader.$swm_child"
+    echo "$swm_child" >"$SWM_LOCK"
+    swm_admission_unlock
+    disown %%
+    echo "sleepwake started (pid $(head -1 "$SWM_LOCK"))" ;;
+  stop)
+    if [[ -f $SWM_LOCK ]]; then
+      swm_lockpid=$(head -1 "$SWM_LOCK")
+      kill "$swm_lockpid" 2>/dev/null
+      # give the daemon time to finish whatever stage it is in (a pre-sleep
+      # pipeline can legitimately take a couple of minutes) before forcing it
+      swm_wait=${SWM_STOP_WAIT:-150}
+      while kill -0 "$swm_lockpid" 2>/dev/null && [[ $swm_wait -gt 0 ]]; do sleep 1; swm_wait=$((swm_wait-1)); done
+      kill -0 "$swm_lockpid" 2>/dev/null && { swm_log "daemon did not stop in time - forcing"; kill -9 "$swm_lockpid" 2>/dev/null; }
+      rm -f "$SWM_LOCK"
+      echo "sleepwake stopped"
+    else
+      echo "sleepwake not running"
+    fi ;;
+  status)
+    swm_lockpid=$(head -1 "$SWM_LOCK" 2>/dev/null)
+    if [[ -n $swm_lockpid ]] && kill -0 "$swm_lockpid" 2>/dev/null; then
+      cat "$SWM_RUN/status.json" 2>/dev/null || echo '{"state":"stopped"}'
+    else
+      echo '{"state":"stopped"}'
+    fi ;;
+  sleep-now)
+    # The manual Sleep command always requests S3, regardless of automatic mode.
+    swm_load_config
+    if swm_monitoring; then
+      swm_monitor_act
+      echo "monitoring: not sleeping, the moment was recorded instead"
+      exit 0
+    fi
+    # Parity is the one condition a manual sleep may not talk its way past.
+    # The Settings page shows it as a ticked, disabled checkbox - "Parity check
+    # / rebuild / clear (always on)" - and a warning you can click through is
+    # not what "always on" says. A suspended pool is harder still: suspending
+    # would hang the machine unkillably, so no confirmation can cover it.
+    # Everything else here stays overridable, which is the point of a button
+    # somebody pressed on purpose.
+    if reason=$(swm_gate_parity); then :
+    else echo "sleep refused: $reason"; exit 1; fi
+    if reason=$(swm_gate_pools); then :
+    else echo "sleep refused: $reason"; exit 1; fi
+    if reason=$(swm_gate_vms); then :
+    else echo "sleep cancelled: $reason"; exit 1; fi
+    if ! swm_op_acquire manual; then
+      echo "sleep cancelled: another sleep operation is already in progress"; exit 1
+    fi
+    swm_execute_sleep sleep ""; swm_rc=$?
+    swm_op_release
+    if [[ $swm_rc -eq 1 ]]; then echo "sleep cancelled: $SWM_EXEC_MSG"; exit 1; fi ;;
+  inhibit)
+    case "$2" in
+      release) swm_inhibit_release; echo "inhibit released" ;;
+      hold) swm_inhibit_set 0; echo "inhibited until released" ;;
+      *) swm_inhibit_set "${2:-60}"; echo "inhibited for ${2:-60} minutes" ;;
+    esac ;;
+  check)
+    # read-only evaluation for the webGUI's pre-flight; never sleeps or writes state
+    swm_load_config
+    if swm_eval_checks observe; then blocked=false; else blocked=true; fi
+    echo "{\"blocked\":$blocked,\"checks\":$SWM_CHECKS_JSON}" ;;
+  ready)
+    swm_load_config
+    swm_ready_json ;;
+  neighbours)
+    swm_load_config
+    swm_neighbours_json "$2" ;;
+  media-test)
+    swm_media_count "$2" "$3" "$4" ;;
+  gpus)
+    # read-only: which NVIDIA cards exist and whose they are right now
+    swm_gpus ;;
+  cron-next)
+    # read-only: lets the settings page show each schedulable task's next run
+    swm_defaults; swm_cron_next "$2" ;;
+  integration)
+    swm_load_config
+    case "$2" in
+      info)           swm_int_info ;;
+      status)         swm_int_status ;;
+      preflight)      swm_int_preflight ;;
+      request-sleep)  swm_int_request_sleep "${3:-}" ;;
+      request-status) swm_int_request_status "${3:-}" ;;
+      *) swm_int_error integration invalid_request "Unknown integration action. Known: info, status, preflight, request-sleep, request-status." false 2 ;;
+    esac ;;
+  __integration-worker)
+    # The coordinated one-shot: manual sleep with no daemon running. Same
+    # lock, same pipeline, same lifecycle files as the daemon path.
+    swm_load_config
+    swm_req_valid_id "${2:-}" || exit 2
+    swm_wait=10
+    until swm_op_acquire worker || [[ $swm_wait -le 0 ]]; do sleep 1; swm_wait=$((swm_wait-1)); done
+    [[ $swm_wait -le 0 ]] && { swm_req_update "$2" failed accept operation_in_progress "Another operation held the pipeline."; swm_req_done "$2"; exit 4; }
+    swm_execute_sleep sleep "$2"
+    swm_op_release ;;
+  version) echo "sleepwake $version" ;;
+  *) echo "Usage: sleepwake start|stop|status|check|ready|sleep-now|inhibit <min|hold|release>|media-test <type> <url> <token>|cron-next <file>|gpus|integration <info|status|preflight|request-sleep [label]|request-status ID|latest>|version"; exit 1 ;;
+esac

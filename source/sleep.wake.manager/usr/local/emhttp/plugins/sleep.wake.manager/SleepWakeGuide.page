@@ -1,0 +1,144 @@
+Menu="SleepWake:5"
+Title="Guide"
+Tag="book"
+---
+<?PHP
+/* Sleep & Wake Manager - Guide tab. GPL-2.0. Replaces Dynamix S3 Sleep by Ronald van den Berg (bonienl). */
+$swm = 'sleep.wake.manager';
+require_once "$docroot/plugins/$swm/include/swm-common.php";
+$swmMacs = swm_macs();
+
+/* Everything below is pre-rendered to a string so the Markdown pass never
+ * sees raw loops or quote-heavy command text - same trick as the VM table
+ * on the Settings page ("pre-rendered so the Markdown pass cannot dissect
+ * it"). $swmFirstMac feeds the copy-ready commands so the common case (one
+ * NIC) needs no editing; the table covers the rest. */
+$swmFirstMac = 'AA:BB:CC:DD:EE:FF';
+if ($swmMacs) {
+  $rows = '';
+  foreach ($swmMacs as $iface => $mac) {
+    $rows .= '<dt>'.htmlspecialchars($iface).'</dt><dd><code>'.htmlspecialchars($mac).'</code></dd>';
+  }
+  $swmMacTable = '<dl class="swm-vmtable">'.$rows.'</dl>';
+  $swmFirstMac = reset($swmMacs);
+} else {
+  $swmMacTable = '<p style="opacity:.7">'._('The network adapter addresses on this server could not be read - look under Settings, Network Settings for the MAC address instead.').'</p>';
+}
+
+$swmCmdStyle = 'font-family:monospace;background:rgba(128,128,128,.15);padding:6px 10px;border-radius:4px;margin:4px 0 10px;word-break:break-all';
+$swmCmdWol   = '<div style="'.$swmCmdStyle.'">wakeonlan '.htmlspecialchars($swmFirstMac).'</div>';
+$swmCmdEther = '<div style="'.$swmCmdStyle.'">etherwake '.htmlspecialchars($swmFirstMac).'</div>';
+
+$swmPsCmd = <<<'EOT'
+$m="__MAC__" -replace '[:-]','';$t=[byte[]](0..5|%{[Convert]::ToByte($m.Substring($_*2,2),16)});$p=[byte[]]((,0xFF*6)+($t*16));$u=New-Object Net.Sockets.UdpClient;$u.Connect([Net.IPAddress]::Broadcast,9);$u.Send($p,$p.Length)|Out-Null
+EOT;
+$swmCmdPs = '<div style="'.$swmCmdStyle.'">'.str_replace('__MAC__', htmlspecialchars($swmFirstMac), $swmPsCmd).'</div>';
+?>
+<link rel="stylesheet" href="/plugins/<?=$swm?>/sleepwake.css?v=<?=filemtime("$docroot/plugins/$swm/sleepwake.css")?>">
+
+<div class="swm-section">_(What this does)_</div>
+
+_(This plugin watches your server and only lets it sleep once it's genuinely not being used. Nobody connected, nothing streaming, no jobs running, network quiet)_.
+
+_(When it sleeps it suspends to RAM, so the power drops right down but everything's still sitting there waiting. If you'd rather it shut down completely you can have that instead. Either way it comes back on whatever schedule you set, and you can always wake it yourself)_.
+
+<div class="swm-section">_(A good starting point)_</div>
+
+_(This is what I'd set up first. It'll have most servers sleeping safely within a few minutes, and it's all on the Settings tab)_.
+
+- _(Set **Execute function** to **Sleep**, under Mode)_.
+- _(Leave **Idle time before sleep** at 30 minutes. You can tighten it later once you trust it)_.
+- _(Add an overnight **Sleep allowed during** window, e.g. 23:00 to 07:00)_.
+- _(Add a **Wake the server automatically** time for first thing in the morning)_.
+- _(**Safety wake after** is optional and off by default. Leave it at 0 to use only your scheduled wake times and other wake methods. Set a number of hours if you want a fallback alarm. Your board must support RTC wake; test it before relying on it)_.
+- _(Set **Dry-run mode** to Yes for the first day. It'll tell you in Recent activity what it would have done, without actually sleeping anything. I'd not skip this bit)_.
+
+_(Everything else can stay as it is until you've got a reason to change it)_.
+
+<div class="swm-section">_(Suggested settings by kind of server)_</div>
+
+_(These are starting points rather than switches to flip. Have a read, then set them yourself on the Settings tab)_.
+
+**_(Media server)_**
+
+- _(Tick **Stay awake while media is streaming** for whichever of Plex, Emby or Jellyfin you run, and enter its server URL and token)_.
+- _(Set **Network must be quieter than** to the Busy preset (250 KB/s))_.
+- _(**Idle time before sleep**: 30 to 60 minutes)_.
+- _(Add an overnight sleep window, and a wake time before the household is up)_.
+
+**_(A server that runs backups)_**
+
+- _(Whatever's doing the backing up is probably a container, so put the name of the process it runs under **Stay awake while these processes run**. Think rclone, restic, duplicati, borg. Containers share your server's kernel, so the process shows up on the host and the plugin can see it)_.
+- _(Tick **Mover**, and anything else that matters, under **Wake in time for**. The server will be up and ready before the job starts)_.
+- _(**Idle time before sleep**: 45 minutes, so a pause between files doesn't send it to sleep mid-job)_.
+- _(You probably don't need a daytime window. Leave **Sleep allowed during** empty and sleep's allowed any time)_.
+
+**_(General Unraid server)_**
+
+- _(The defaults suit most home setups as they are)_.
+- _(Add an overnight window and a morning wake time. That's normally all you need)_.
+
+**_(Docker or VM host)_**
+
+- _(Untick the pool your appdata lives on under **Wait for pool inactivity**. It's rarely truly idle, so it'd hold sleep off all night)_.
+- _(Set **How disk activity is detected** to Read/write activity only)_.
+- _(Set a policy for each VM under **VM handling**. Anything with hardware passed through defaults to Block sleep, because that hardware won't survive the host sleeping. Block sleep and Shut down are both safe choices for those, so pick whichever suits you. Blocking means the server stays up while that VM's running, shutting down means it can still sleep. What you don't want is to pause one and hope for the best)_.
+- _(Put anything that doesn't cope with being suspended under **Restart these containers after waking**. Database engines and VPN clients are the usual culprits)_.
+
+<div class="swm-section">_(If you have an NVIDIA card)_</div>
+
+_(This is the one I'd really encourage you to read, because without it a server with an NVIDIA card generally can't be left to sleep at all)_.
+
+_(Here's the problem. An NVIDIA card doesn't survive a suspend while its driver is loaded. The server itself wakes up perfectly well, but the GPU doesn't. nvidia-smi hangs or comes back empty, CUDA's gone, and anything that was using the card can't see a GPU at all. That's Ollama, Plex, Emby, ComfyUI, whatever you've got doing transcoding or AI work. Usually the only way out is a reboot, which rather defeats the point of sleeping in the first place)_.
+
+_(What **NVIDIA GPU sleep fix** does about it, under Actions before sleep)_:
+
+- _(**Before sleeping**, it looks for every running container that uses the GPU. It spots them either by their runtime being nvidia, or by them setting NVIDIA_VISIBLE_DEVICES - so it finds them whether you set the card up through Unraid's template or by hand)_.
+- _(It writes that list down, then stops them, giving each one up to 30 seconds to finish what it's doing)_.
+- _(It switches off persistence mode, which otherwise pins the driver in memory whether anything's using it or not)_.
+- _(Then it unloads the driver, retrying for about 30 seconds)_.
+- _(**After waking**, it loads the driver again, waits for the card to answer, and starts exactly the containers it stopped. Nothing else gets touched, and anything you'd already stopped stays stopped)_.
+
+_(Stopping the containers first isn't tidiness, it's the only way this works. A container running a CUDA workload holds the driver open, and while it does, the driver can't be unloaded at all)_.
+
+_(If the driver won't unload, something else is still holding the card. The plugin cancels the sleep and tells you, and that's deliberate. Sleeping anyway would mean waking up to a GPU that needs a reboot to fix. Have a look in the system log and it'll name the modules that were stuck and what was holding them)_.
+
+_(If you pass a GPU through to a VM instead, this isn't the setting you want. Use **VM handling** on the Settings tab. Passed-through hardware rarely survives the host sleeping, which is why those VMs block sleep by default)_.
+
+<div class="swm-section">_(How to wake this server)_</div>
+
+_(Once your server's asleep, you wake it by sending a magic packet to one of the network adapters below. That works from anything on the same network, and from outside it too if your router's set up to forward the packet)_.
+
+<?=$swmMacTable?>
+
+_(Copy one of these. They're already filled in with this server's own MAC address)_.
+
+**_(Linux or macOS)_**
+
+<?=$swmCmdWol?>
+
+_(Haven't got wakeonlan? It's sudo apt install wakeonlan on Debian and Ubuntu, or brew install wakeonlan on a Mac. Some distributions use etherwake instead)_.
+
+<?=$swmCmdEther?>
+
+**_(Windows PowerShell)_**
+
+<?=$swmCmdPs?>
+
+_(Phone apps take the same MAC address, so you can add it to one of those and wake your server with a tap)_.
+
+_(Wake-on-LAN has to be switched on in the BIOS as well. Look for Wake on LAN, or Power On by PCI-E Device, usually under Power Management. The plugin sets the option on the network card for you, under Set WOL options before sleep, but it can't get into your BIOS)_.
+
+**_(A server that won't wake over the network)_**
+
+_(Some boards never answer a magic packet, or lose the ability after a power cut. If yours is one of them, give it a shutdown window instead of a sleep one for the hours you're away, and put it on a smart plug. Once it's powered off you cut the mains from your phone and restore it when you want the server back, and the board switches itself on. For that to work set "Restore on AC power loss" (sometimes "AC back function" or "After power failure") to Power On in the BIOS, and switch off ErP or EuP so the setting is honoured. While the mains is cut nothing can wake the server - not the alarm, not wake-on-LAN - so the plugin's wake times do nothing until the plug is back on)_.
+
+<div class="swm-section">_(If something is not right)_</div>
+
+_(It never sleeps)_. _(Open the Status tab. The list of conditions shows exactly what's holding it awake right now, and the line underneath tells you what's been blocking it most over the last day. The usual culprit is the network limit being set below whatever your server chatters away at when idle, so compare it against the live reading next to **Network must be quieter than** in Settings)_.
+
+_(It won't wake)_. _(Press **Check this server** on the Status tab. It'll tell you whether your board is really offering deep sleep, whether a wake alarm can be set, and whether wake-on-LAN is on. A scheduled wake or an enabled **Safety wake after** alarm can provide another way back, but both depend on your board supporting RTC wake. The safety alarm is off at 0; it doesn't replace testing your wake method)_.
+
+_(It stopped noticing one of my devices)_. _(If you added it under **Stay awake while these hosts respond** as an IP address, and that device gets its address from DHCP, it's probably just been given a different one. Give it a fixed reservation on your router, or use its hostname instead if your network publishes one)_.
+
+_(It sleeps while I'm using it)_. _(Raise **Idle time before sleep**, or add the machine you're working from under **Stay awake while these hosts respond**. If it's a particular job being interrupted, put its name under **Stay awake while these processes run**)_.
