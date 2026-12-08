@@ -740,7 +740,7 @@ _(Debug)_:
 <div class="swm-section-end"></div>
 
 <input type="submit" name="#default" value="_(Default)_"><input type="button" value="_(Settings summary)_" onclick="SwmSummary.open()">
-: <input type="submit" name="#apply" value="_(Apply)_"><input type="button" value="_(Done)_" onclick="done()">
+: <span><input type="submit" name="#apply" value="_(Apply)_"></span><span><input type="button" value="_(Done)_" onclick="done()"></span>
 
 </form>
 
