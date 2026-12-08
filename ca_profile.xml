@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<CommunityApplications>
-  <Profile>Sleep &amp; Wake Manager puts an Unraid server to sleep or shuts it down when nobody's using it, and wakes it again on a schedule, ahead of Unraid's own jobs, or by wake-on-LAN. It replaces Dynamix S3 Sleep by Ronald van den Berg, imports its settings and offers to remove it. Questions and bug reports go to GitHub Issues on this repository.</Profile>
-  <Icon>https://raw.githubusercontent.com/SpaceinvaderOne/unraid-sleep-wake-manager/main/assets/icon.png</Icon>
-  <WebPage>https://github.com/SpaceinvaderOne/unraid-sleep-wake-manager</WebPage>
-</CommunityApplications>

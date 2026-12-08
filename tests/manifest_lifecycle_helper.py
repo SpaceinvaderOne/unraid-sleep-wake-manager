@@ -236,7 +236,7 @@ def main():
                 dcfg.write_text(dynamix)
                 service = {'update-off': '0', 'enabled-two': '2', 'enabled-monitor': '3'}.get(case, '1')
                 put(cfgpath, 'service="' + service + '"\ncustom="preserve"\n')
-            saved = (root / cfgpath.lstrip('/')).read_bytes() if case != 'fresh' else defaults.encode()
+            saved = (root / cfgpath.lstrip('/')).read_bytes() if case != 'fresh' else None
             if case in ('legacy-flash', 'legacy-ram'):
                 put(('/boot/config/plugins/' if case == 'legacy-flash' else '/var/log/plugins/') + 'dynamix.s3.sleep.plg', 'other registration')
             sentinel = put('/boot/config/plugins/other.plugin.plg', 'keep registration')
@@ -263,8 +263,13 @@ def main():
                       prefix + ': install-open failure preserves cfg and admission state')
                 continue
             check(post.returncode == 0, prefix + '/' + case + ': post-install exits successfully')
-            check((root / cfgpath.lstrip('/')).read_bytes() == saved,
-                  prefix + '/' + case + ': defaults copied only for fresh install')
+            installed_cfg = root / cfgpath.lstrip('/')
+            if case == 'fresh':
+                check(not installed_cfg.exists(),
+                      prefix + '/' + case + ': install leaves shipped defaults unsaved')
+            else:
+                check(installed_cfg.read_bytes() == saved,
+                      prefix + '/' + case + ': install preserves saved settings')
             check(not staged.exists(), prefix + '/' + case + ': staging job removed')
             queued = root / 'queued.sh'
             check(queued.exists() == (case != 'array-stopped'), prefix + '/' + case + ': queue only with started array')

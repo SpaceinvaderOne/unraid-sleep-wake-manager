@@ -1,0 +1,243 @@
+<?xml version='1.0' standalone='yes'?>
+
+<!DOCTYPE PLUGIN [
+<!ENTITY name      "sleep.wake.manager">
+<!ENTITY author    "SpaceinvaderOne">
+<!ENTITY version   "2026.12.08.2046">
+<!ENTITY launch    "Settings/SleepWake">
+<!-- Base URL for plugin updates and package downloads. -->
+<!ENTITY repo      "https://raw.githubusercontent.com/SpaceinvaderOne/unraid-sleep-wake-manager/main">
+<!ENTITY pluginURL "&repo;/unraid-plugin/&name;.plg">
+<!ENTITY packURL   "&repo;/packages/pluginmain/&name;-&version;-x86_64.txz">
+<!ENTITY source    "/boot/config/plugins/&name;/&name;">
+<!-- Version and checksum must describe the package named by this manifest. -->
+<!ENTITY MD5       "976d8283fc851efff0752f178d0f9585">
+<!ENTITY here    "/boot/sleep.wake.manager-install">
+]>
+
+<PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" min="7.0.0">
+
+<!--
+  Install without downloading anything.
+    1. mkdir -p /boot/sleep.wake.manager-install
+    2. copy both files into it:
+         sleep.wake.manager-portable.plg
+         sleep.wake.manager-2026.12.08.2046-x86_64.txz
+    3. plugin install /boot/sleep.wake.manager-install/sleep.wake.manager-portable.plg
+  Both files can be deleted afterwards. Everything else behaves exactly as a
+  normal install: the package is copied to /boot/config/plugins so it survives
+  a reboot, and removal works from the Plugins page as usual.
+-->
+<CHANGES>
+##Sleep &amp; Wake Manager
+
+###2026.12.08
+- A new install keeps its settings at the defaults until you press Apply, so later releases can improve a default you never changed.
+- Fix the Apply and Done buttons on the Settings page showing extra wide.
+
+###2026.12.07
+First public release.
+
+- Sleep or shut down your server after an idle countdown. Paint windows on a 24 hour strip, each with its own action, idle time and days.
+- When a shutdown window follows a sleep window, the running daemon can wake your server one shutdown idle period early. The countdown then aims to shut it down as that window opens. Activity still holds it awake, and you can turn this wake off for each shutdown window.
+- Keep your server awake for disk activity, network traffic, open SMB files, SSH or telnet sessions, chosen hosts and processes, or Plex, Emby and Jellyfin streams. Choose which activity checks to use.
+- Parity checks and rebuilds block sleep. The mover also blocks sleep unless you turn that check off. A manual inhibit holds sleep off, with a settling period after waking.
+- Set labelled RTC wake alarms, or wake ahead of selected Unraid jobs. An optional safety wake alarm is off by default. Enable wake-on-LAN on every network port, including one cabled only for waking, and send wake packets to other devices after waking. RTC alarms and wake-on-LAN depend on your hardware, including when waking from shutdown. Test waking your server before relying on an unattended schedule.
+- Choose whether each VM pauses, shuts down or blocks sleep. VMs with passed-through hardware default to blocking sleep.
+- Unload the NVIDIA driver before sleep and reload it after waking, stopping and restarting containers using the card. Sleep is cancelled if the driver won't unload. Restart other chosen containers after waking, or run your own scripts before sleep and after wake.
+- See the countdown and what's keeping your server awake on the Status tab. The Report tab goes day by day, showing when the server slept and, when it didn't, what kept it awake or why a sleep attempt failed. A readiness check helps you check sleep support and wake settings.
+- When the kernel refuses to suspend, the plugin names the cause from the kernel log, such as a task that wouldn't pause or a network share stuck reconnecting.
+- Machine integration reports capabilities, schedule and live status, checks readiness and tracks sleep requests over SSH. These requests always ask for S3 sleep, never shutdown.
+- Import settings from Dynamix S3 Sleep, with an option to uninstall the old plugin.
+</CHANGES>
+
+<!--
+Sleep & Wake Manager - automatic and manual sleep, with scheduled wake.
+Released under the GPL-2.0.
+
+Continues the work of Ronald van den Berg (bonienl), author of Dynamix S3 Sleep.
+-->
+
+<!-- PRE-INSTALL SCRIPT -->
+<FILE Run="/bin/bash">
+<INLINE>
+cfg="/boot/config/plugins/dynamix/dynamix.cfg"
+
+# add_key comes from Dynamix S3 Sleep by Ronald van den Berg (bonienl).
+add_key(){
+  key=$(echo $2|cut -d'=' -f1)
+  section=$(sed -n "/^\[$1\]/,/^\[/p" $cfg)
+  if [[ -z $section ]]; then
+    echo -e "[$1]\n$2" >>$cfg
+  else
+    if [[ $(echo $section|grep "$key="|wc -l) -eq 0 ]]; then
+      sed -i "$(sed -n "/^\[$1\]/,/^\[/=" $cfg|tail -1) i $2" $cfg
+    fi
+  fi
+}
+
+# The Sleep button on the Array Operation page is rendered by the webGUI only
+# for a plugin registered here. Confirmation defaults on, as it powers down a
+# running server.
+if [[ -e $cfg ]]; then
+  add_key 'confirm' 'sleep="1"'
+  add_key 'display' 'sleep="plugins/&name;/Sleep.php"'
+else
+  echo -e "[confirm]\nsleep=\"1\"" >$cfg
+  echo -e "[display]\nsleep=\"plugins/&name;/Sleep.php\"" >>$cfg
+fi
+
+# An old S3 Sleep install owns that same key. Leave it alone while both are
+# installed, so its button keeps working during the changeover - ours hides
+# itself in that situation anyway. Once the old plugin is gone its remove
+# script deletes the key outright, so claim it only when it is absent or stale.
+legacy=no
+[[ -e /var/log/plugins/dynamix.s3.sleep.plg || -e /boot/config/plugins/dynamix.s3.sleep.plg ]] &amp;&amp; legacy=yes
+if [[ $legacy == no ]] &amp;&amp; grep -q '^sleep="plugins/dynamix.s3.sleep/Sleep.php"' $cfg 2>/dev/null; then
+  sed -i 's|^sleep="plugins/dynamix.s3.sleep/Sleep.php"|sleep="plugins/&name;/Sleep.php"|' $cfg
+fi
+
+# Stop the running service before its files are replaced underneath it
+/usr/local/emhttp/plugins/&name;/scripts/rc.sleepwake stop 2>/dev/null
+
+# Drop any previously downloaded package that is not the one we are installing
+MD5=$(md5sum &source;.txz 2>/dev/null|grep -Po '^\S+')
+if [[ $MD5 != &MD5; ]]; then
+  rm -f &source;*.txz
+fi
+</INLINE>
+</FILE>
+
+<!-- SOURCE PACKAGE -->
+<FILE Name="&source;.txz" Run="upgradepkg --install-new --reinstall">
+<LOCAL>&here;/sleep.wake.manager-2026.12.08.2046-x86_64.txz</LOCAL>
+</FILE>
+
+<!-- The service has to start detached, or it holds the plugin install open -->
+<FILE Name="/tmp/swm_start_service" Mode="0770">
+<INLINE>
+#!/bin/bash
+/usr/local/emhttp/plugins/&name;/scripts/rc.sleepwake start
+</INLINE>
+</FILE>
+
+<!-- POST-INSTALL SCRIPT -->
+<FILE Run="/bin/bash">
+<INLINE>
+getkey(){
+  local mdcmd=/proc/mdstat
+  if [[ -e $mdcmd ]]; then
+    grep -Po "^$1=\K.*" $mdcmd
+  fi
+}
+
+# Reopen admission only after an interrupted or completed removal is quiescent.
+if ! /usr/local/emhttp/plugins/&name;/scripts/sleepwake maintenance install-open; then
+  echo "Installation cannot start the service while removal is active. Wait for removal to finish, then reinstall."
+  exit 1
+fi
+
+# Only start when the user has actually enabled it and the array is up: the
+# daemon reads disks.ini, which is not meaningful before the array starts.
+# rc.sleepwake re-checks the config itself, so a disabled install stays stopped.
+if [[ $(getkey mdState) == STARTED ]]; then
+  at -M -f /tmp/swm_start_service now 2>/dev/null
+fi
+rm -f /tmp/swm_start_service
+
+# Web-served files must not be executable
+chmod 644 $(awk '/\.(htm|php|js|page|css|png|plg|gif|cfg|md)$/ {print "/"$0}' /var/log/packages/&name;) 2>/dev/null
+
+echo ""
+echo "-----------------------------------------------------------"
+echo " Sleep &amp; Wake Manager &version; is installed."
+echo ""
+echo " Settings -> Sleep &amp; Wake Manager to configure it."
+echo " Read the Guide tab first if this is your first time - it"
+echo " explains how to wake the server once it is asleep."
+echo ""
+echo " Replaces Dynamix S3 Sleep by Ronald van den Berg (bonienl),"
+echo " with thanks."
+echo "-----------------------------------------------------------"
+echo ""
+</INLINE>
+</FILE>
+
+<!-- REMOVE SCRIPT -->
+<!--
+  Everything this plugin puts on a server, and where removal deals with it:
+
+    package files   /usr/local/emhttp/plugins/&name;      removepkg
+    settings        /boot/config/plugins/&name;           deleted
+    working state   /var/run/&name;, /tmp/&name;          deleted
+    admission gate  /var/run/sleep.wake.manager.admission          retained closed until reinstall or reboot
+    button          [display] sleep= in dynamix.cfg       our line only
+    confirmation    [confirm] sleep= in dynamix.cfg       shared preference retained
+    wake alarm      the hardware clock                    disarmed
+    the daemon      a background process                  stopped, and waited for
+
+  Nothing else is written: no cron entries, no files outside these paths, and
+  nothing owned by another plugin is touched.
+-->
+<FILE Run="/bin/bash" Method="remove">
+<INLINE>
+cfg=/boot/config/plugins/dynamix/dynamix.cfg
+
+# Close admission before stopping: new requests must not enter during removal.
+if ! /usr/local/emhttp/plugins/&name;/scripts/sleepwake maintenance begin $$; then
+  echo "Removal cannot begin while another maintenance operation is active. Wait, then try again."
+  exit 1
+fi
+
+# Ask the service to stop, then wait for it. It finishes the cycle it is in
+# rather than dying mid-suspend, so removing its scripts immediately would
+# pull them out from under a process still using them.
+/usr/local/emhttp/plugins/&name;/scripts/rc.sleepwake stop 2&gt;/dev/null
+active="&name;/scripts/[s]leepwake (start|sleep-now|__integration-worker|integration request-sleep)"
+for i in $(seq 1 75); do
+  pgrep -f "$active" &gt;/dev/null || break
+  sleep 1
+done
+if pgrep -f "$active" &gt;/dev/null; then
+  echo "Removal cancelled: a sleep operation is still running. Wait for it to finish, then remove the plugin again."
+  exit 1
+fi
+
+if ! /usr/local/emhttp/plugins/&name;/scripts/sleepwake maintenance ready $$; then
+  echo "Removal is waiting for admitted requests to finish. Try removal again after they finish, or reinstall to reopen requests."
+  exit 1
+fi
+
+# An alarm may be armed for a sleep that will now never happen, which would
+# switch the server back on by itself after the plugin has gone.
+rtcwake -m disable &gt;/dev/null 2&gt;&amp;1
+
+# Remove only this plugin's button in the display section. The confirmation
+# preference is shared, and its value alone cannot establish ownership.
+if [[ -e $cfg ]]; then
+  sed -i '/^\[display\]/,/^\[/{\|^sleep="plugins/&name;/Sleep.php"$|d;}' "$cfg"
+fi
+
+# Status, counters and staged copies of user scripts. On tmpfs, so it would
+# clear at the next boot anyway, but until then the webGUI could still read a
+# status file for a plugin that is no longer installed.
+rm -rf /var/run/&name; /tmp/&name;
+
+# Settings, the saved energy total, and any pre or post script the user wrote.
+rm -rf /boot/config/plugins/&name;
+
+removepkg &name;
+
+echo ""
+echo "-----------------------------------------------------------"
+echo " Sleep &amp; Wake Manager has been removed."
+echo ""
+echo " Its settings, the saved energy total and any custom scripts"
+echo " went with it. The wake alarm has been disarmed, so the server"
+echo " will not switch itself back on."
+echo "-----------------------------------------------------------"
+echo ""
+</INLINE>
+</FILE>
+
+</PLUGIN>

@@ -3,7 +3,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "sleep.wake.manager">
 <!ENTITY author    "SpaceinvaderOne">
-<!ENTITY version   "2026.12.07.1947">
+<!ENTITY version   "2026.12.08.2046">
 <!ENTITY launch    "Settings/SleepWake">
 <!-- Base URL for plugin updates and package downloads. -->
 <!ENTITY repo      "https://raw.githubusercontent.com/SpaceinvaderOne/unraid-sleep-wake-manager/main">
@@ -11,13 +11,17 @@
 <!ENTITY packURL   "&repo;/packages/pluginmain/&name;-&version;-x86_64.txz">
 <!ENTITY source    "/boot/config/plugins/&name;/&name;">
 <!-- Version and checksum must describe the package named by this manifest. -->
-<!ENTITY MD5       "66441f9e64c07892309d9a003904abb1">
+<!ENTITY MD5       "976d8283fc851efff0752f178d0f9585">
 ]>
 
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" min="7.0.0">
 
 <CHANGES>
 ##Sleep &amp; Wake Manager
+
+###2026.12.08
+- A new install keeps its settings at the defaults until you press Apply, so later releases can improve a default you never changed.
+- Fix the Apply and Done buttons on the Settings page showing extra wide.
 
 ###2026.12.07
 First public release.
@@ -109,13 +113,6 @@ fi
 <!-- POST-INSTALL SCRIPT -->
 <FILE Run="/bin/bash">
 <INLINE>
-cfgdir=/boot/config/plugins/&name;
-cfg=$cfgdir/&name;.cfg
-mkdir -p $cfgdir
-if [[ ! -e $cfg ]]; then
-  cp /usr/local/emhttp/plugins/&name;/default.cfg $cfg
-fi
-
 getkey(){
   local mdcmd=/proc/mdstat
   if [[ -e $mdcmd ]]; then
@@ -148,8 +145,8 @@ echo " Settings -> Sleep &amp; Wake Manager to configure it."
 echo " Read the Guide tab first if this is your first time - it"
 echo " explains how to wake the server once it is asleep."
 echo ""
-echo " Continues the work of Ronald van den Berg (bonienl),"
-echo " author of Dynamix S3 Sleep."
+echo " Replaces Dynamix S3 Sleep by Ronald van den Berg (bonienl),"
+echo " with thanks."
 echo "-----------------------------------------------------------"
 echo ""
 </INLINE>
