@@ -109,13 +109,6 @@ fi
 <!-- POST-INSTALL SCRIPT -->
 <FILE Run="/bin/bash">
 <INLINE>
-cfgdir=/boot/config/plugins/&name;
-cfg=$cfgdir/&name;.cfg
-mkdir -p $cfgdir
-if [[ ! -e $cfg ]]; then
-  cp /usr/local/emhttp/plugins/&name;/default.cfg $cfg
-fi
-
 getkey(){
   local mdcmd=/proc/mdstat
   if [[ -e $mdcmd ]]; then
