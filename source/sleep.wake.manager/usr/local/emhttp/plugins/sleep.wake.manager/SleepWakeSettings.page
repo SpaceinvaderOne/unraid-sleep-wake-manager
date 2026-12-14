@@ -547,7 +547,7 @@ _(NVIDIA GPU sleep fix)_:
   <?=$swmGpuNote?></span>
 
 :swm_gpu_plug:
-> _(An NVIDIA card usually doesn't survive suspend with its driver still loaded. The machine wakes up, but the GPU comes back wedged: nvidia-smi hangs, CUDA is gone, and every container that was using the card can no longer see it until you reboot. So before sleeping this stops the containers using the card, unloads the driver, and after waking loads it again and restarts exactly those containers)_.
+> _(An NVIDIA card usually doesn't survive suspend with its driver still loaded. The machine wakes up, but the GPU comes back wedged: nvidia-smi hangs, CUDA is gone, and every container that was using the card can no longer see it until you reboot. So before sleeping this stops the containers using the card, unloads the driver, and after waking loads it again and restarts exactly those containers. When the server shuts down instead of sleeping, the driver is left loaded)_.
 >
 > _(This is for cards the server itself uses - containers, transcoding. A card passed through to a VM is a different story: the VM keeps hold of it, so it's the VM that has to be dealt with, under)_ <b>_(VM handling)_</b> _(- VMs with passthrough default to blocking sleep)_.
 >

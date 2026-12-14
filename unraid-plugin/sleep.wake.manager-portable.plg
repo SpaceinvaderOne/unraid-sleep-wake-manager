@@ -3,7 +3,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "sleep.wake.manager">
 <!ENTITY author    "SpaceinvaderOne">
-<!ENTITY version   "2026.12.08.2046">
+<!ENTITY version   "2026.12.14.1508">
 <!ENTITY launch    "Settings/SleepWake">
 <!-- Base URL for plugin updates and package downloads. -->
 <!ENTITY repo      "https://raw.githubusercontent.com/SpaceinvaderOne/unraid-sleep-wake-manager/main">
@@ -11,7 +11,7 @@
 <!ENTITY packURL   "&repo;/packages/pluginmain/&name;-&version;-x86_64.txz">
 <!ENTITY source    "/boot/config/plugins/&name;/&name;">
 <!-- Version and checksum must describe the package named by this manifest. -->
-<!ENTITY MD5       "976d8283fc851efff0752f178d0f9585">
+<!ENTITY MD5       "a7b2c8ee48ffd250ca4e98586576ffa7">
 <!ENTITY here    "/boot/sleep.wake.manager-install">
 ]>
 
@@ -22,7 +22,7 @@
     1. mkdir -p /boot/sleep.wake.manager-install
     2. copy both files into it:
          sleep.wake.manager-portable.plg
-         sleep.wake.manager-2026.12.08.2046-x86_64.txz
+         sleep.wake.manager-2026.12.14.1508-x86_64.txz
     3. plugin install /boot/sleep.wake.manager-install/sleep.wake.manager-portable.plg
   Both files can be deleted afterwards. Everything else behaves exactly as a
   normal install: the package is copied to /boot/config/plugins so it survives
@@ -30,6 +30,9 @@
 -->
 <CHANGES>
 ##Sleep &amp; Wake Manager
+
+###2026.12.14
+- The NVIDIA driver is no longer unloaded before a shutdown, only before sleep.
 
 ###2026.12.08
 - A new install keeps its settings at the defaults until you press Apply, so later releases can improve a default you never changed.
@@ -110,7 +113,7 @@ fi
 
 <!-- SOURCE PACKAGE -->
 <FILE Name="&source;.txz" Run="upgradepkg --install-new --reinstall">
-<LOCAL>&here;/sleep.wake.manager-2026.12.08.2046-x86_64.txz</LOCAL>
+<LOCAL>&here;/sleep.wake.manager-2026.12.14.1508-x86_64.txz</LOCAL>
 </FILE>
 
 <!-- The service has to start detached, or it holds the plugin install open -->

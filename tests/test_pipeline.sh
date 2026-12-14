@@ -86,6 +86,21 @@ postwake" "$(cat "$GPU_LOG")" "gpu teardown veto rolled back via gpu-postwake.sh
 : >"$GPU_LOG"
 swm_gpuFailMode=continue
 assert_rc 0 "gpu continue mode ignores presleep failure" swm_pre_sleep
+
+# A shutdown leaves the driver loaded: neither GPU script runs, so a driver
+# that would refuse to unload cannot cancel a power-off.
+: >"$GPU_LOG"
+swm_gpuFailMode=cancel
+out=$(swm_pre_sleep shutdown); rc=$?
+assert_eq 0 "$rc" "shutdown is not vetoed by the GPU stage"
+assert_eq "" "$(cat "$GPU_LOG")" "shutdown runs neither gpu-presleep.sh nor gpu-postwake.sh"
+
+# A sleep with the same settings still unloads the driver.
+: >"$GPU_LOG"
+out=$(swm_pre_sleep sleep); rc=$?
+assert_eq 1 "$rc" "sleep still runs the GPU stage"
+assert_eq "presleep
+postwake" "$(cat "$GPU_LOG")" "sleep still unloads and, on failure, restores the driver"
 swm_gpuFix=no; swm_gpuFailMode=cancel
 
 # --- the user pre-sleep script is materialized from the cfg value

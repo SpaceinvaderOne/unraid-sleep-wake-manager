@@ -48,7 +48,7 @@ function swm_knowledge_settings() {
     'Stay awake while these processes run' => "process name patterns checked with pgrep; a match freezes the countdown.",
     'Stay awake while media is streaming' => "asks Plex/Emby/Jellyfin for ACTIVE playback sessions via their APIs; an idle open app does not count. An unreachable media server never blocks sleep.",
     'VM handling' => "ignore (VMs never considered) | block (any running VM blocks sleep) | per VM: each VM gets pause (suspend+resume, clock resynced via guest agent), shutdown (stopped before sleep, started after wake), or block. VMs with passed-through hardware default to block.",
-    'NVIDIA GPU sleep fix' => "host-owned NVIDIA cards usually wedge over suspend. This stops GPU containers, unloads the nvidia driver before sleep, reloads it and restarts those containers after wake. Its failure mode setting: cancel sleep, or sleep anyway.",
+    'NVIDIA GPU sleep fix' => "host-owned NVIDIA cards usually wedge over suspend. This stops GPU containers, unloads the nvidia driver before sleep, reloads it and restarts those containers after wake. It does nothing on a shutdown. Its failure mode setting: cancel sleep, or sleep anyway.",
     'Run these user scripts before sleep' => "User Scripts plugin scripts run before sleeping; conditions keep being watched and the sleep is abandoned if the server becomes busy while they run.",
     'Tell me if a script runs longer than' => "notification threshold for long pre-sleep scripts.",
     'Give up on scripts after' => "hard ceiling; past it the sleep attempt is abandoned.",

@@ -97,6 +97,7 @@ _(What **NVIDIA GPU sleep fix** does about it, under Actions before sleep)_:
 - _(It writes that list down, then stops them, giving each one up to 30 seconds to finish what it's doing)_.
 - _(It switches off persistence mode, which otherwise pins the driver in memory whether anything's using it or not)_.
 - _(Then it unloads the driver, retrying for about 30 seconds)_.
+- _(None of this happens when the server shuts down instead of sleeping. The card is powered off with the rest of the machine)_.
 - _(**After waking**, it loads the driver again, waits for the card to answer, and starts exactly the containers it stopped. Nothing else gets touched, and anything you'd already stopped stays stopped)_.
 
 _(Stopping the containers first isn't tidiness, it's the only way this works. A container running a CUDA workload holds the driver open, and while it does, the driver can't be unloaded at all)_.

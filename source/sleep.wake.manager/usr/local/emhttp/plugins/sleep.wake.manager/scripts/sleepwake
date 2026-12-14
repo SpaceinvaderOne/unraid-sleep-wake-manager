@@ -1751,7 +1751,11 @@ swm_pre_sleep() { # $1 = sleep | shutdown
   local SWM_EXEC_ACTION=${1:-sleep}
   local rc
   if ! swm_vms_prepare; then swm_vms_restore; echo "virtual machines"; return 1; fi
-  if [[ $swm_gpuFix == yes ]]; then
+  # The driver is unloaded only for a suspend. A shutdown powers the card off
+  # anyway, and Unraid stops the containers using it as part of shutting down.
+  local gpu=no
+  [[ $swm_gpuFix == yes && $SWM_EXEC_ACTION != shutdown ]] && gpu=yes
+  if [[ $gpu == yes ]]; then
     "$SWM_SCRIPTS/gpu-presleep.sh"; rc=$?
     if [[ $rc -ne 0 && $swm_gpuFailMode == cancel ]]; then
       "$SWM_SCRIPTS/gpu-postwake.sh"; swm_vms_restore
@@ -1763,7 +1767,7 @@ swm_pre_sleep() { # $1 = sleep | shutdown
     local sp; sp=$(swm_materialize_script "$swm_preScript" "$SWM_EXEC/preRun")
     swm_run_user_script "$sp" "$swm_preTimeout"; rc=$?
     if [[ $rc -ne 0 && $swm_preFailMode == cancel ]]; then
-      [[ $swm_gpuFix == yes ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
+      [[ $gpu == yes ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
       swm_vms_restore
       echo "user pre-sleep script (rc $rc)"; return 1
     fi
@@ -1785,7 +1789,7 @@ swm_pre_sleep() { # $1 = sleep | shutdown
       done
       if [[ -z $wolok ]]; then
         swm_log "the wake alarm could not be set and wake-on-LAN is off - not sleeping"
-        [[ $swm_gpuFix == yes ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
+        [[ $gpu == yes ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
         swm_vms_restore
         echo "wake alarm (nothing could bring this server back)"
         return 1
@@ -2998,7 +3002,7 @@ swm_execute_sleep() { # $1 action, $2 request id or "", $3 auto or "" -> 0 slept
   fi
   if [[ $boundary_blocked == yes ]]; then
     local hcode=${hard%%$'\t'*} hreason=${hard#*$'\t'}
-    [[ $swm_gpuFix == yes ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
+    [[ $swm_gpuFix == yes && $action != shutdown ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
     swm_vms_restore
     swm_log "sleep stopped at the final check: $hreason"
     swm_history "veto: $hreason"
@@ -3025,7 +3029,7 @@ swm_execute_sleep() { # $1 action, $2 request id or "", $3 auto or "" -> 0 slept
   # and unloaded the GPU driver. Nothing else puts those back, so run the
   # restore side now, then hold off rather than retrying every cycle on a
   # machine that cannot suspend.
-  [[ $swm_gpuFix == yes ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
+  [[ $swm_gpuFix == yes && $action != shutdown ]] && "$SWM_SCRIPTS/gpu-postwake.sh"
   swm_vms_restore
   if [[ $suspend_rc -eq 3 ]]; then
     SWM_EXEC_MSG="The sleep worker is stopping"

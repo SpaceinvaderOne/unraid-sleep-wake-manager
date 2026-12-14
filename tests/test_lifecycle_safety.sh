@@ -69,7 +69,9 @@ run_boundary() {
   if [[ -z $expected ]]; then
     assert_eq 1 "$rc" "$kind/$timing aborted"
     assert_eq vm-restore "$(sed -n '/^vm-restore$/p' "$SWM_RUN/events")" "$kind/$timing restores VMs once"
-    assert_eq gpu-restore "$(sed -n '/^gpu-restore$/p' "$SWM_RUN/events")" "$kind/$timing restores GPU once"
+    # A shutdown never unloads the driver, so there is nothing to reload.
+    gpu_expect=gpu-restore; [[ $ACTION == shutdown ]] && gpu_expect=''
+    assert_eq "$gpu_expect" "$(sed -n '/^gpu-restore$/p' "$SWM_RUN/events")" "$kind/$timing GPU restore matches the action"
     if [[ -n $rid ]]; then
       assert_eq failed "$(swm_req_field "$rid" state)" 'stopped request terminal state'
       assert_eq boundary "$(swm_req_field "$rid" stage)" 'stopped request boundary stage'
@@ -145,7 +147,8 @@ for timing in notify flush history; do
   assert_eq awake "$(<"$SWM_SYS/power/state")" "$timing never writes mem"
   assert_eq '' "$(sed -n '/^poweroff$/p' "$SWM_RUN/events")" "$timing never powers off"
   assert_eq vm-restore "$(sed -n '/^vm-restore$/p' "$SWM_RUN/events")" "$timing restores VMs"
-  assert_eq gpu-restore "$(sed -n '/^gpu-restore$/p' "$SWM_RUN/events")" "$timing restores GPU"
+  gpu_expect=gpu-restore; [[ $ACTION == shutdown ]] && gpu_expect=''
+  assert_eq "$gpu_expect" "$(sed -n '/^gpu-restore$/p' "$SWM_RUN/events")" "$timing GPU restore matches the action"
   assert_eq stopping "$(swm_req_field "$rid" code)" "$timing has stopping not kernel failure"
   assert_eq no "$( [[ -e $SWM_RUN/inhibit ]] && echo yes || echo no )" "$timing does not impose kernel-failure inhibit"
 done
